@@ -1,0 +1,48 @@
+
+# Rust build artifacts
+/target/
+/dist/
+
+# Compiled binaries
+/rust-file-server
+/rust-file-server.exe
+/rust-file-server-arm64
+/rust-file-server-amd64
+/rfs
+/rfs.exe
+
+# Application data
+/data/
+/backups/
+/logs/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!.env_example
+
+# Databases
+*.redb
+*.redb.*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Temporary files
+*.partial
+*.tmp
+*.log
+
+# IDE and editors
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+
+# Operating systems
+.DS_Store
+Thumbs.db
+Desktop.ini
