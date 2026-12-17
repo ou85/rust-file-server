@@ -230,16 +230,17 @@
         .folder-button:hover { background: #f0f0f0; }
         .folder-browser { margin: 1.5rem 0 0; border-top: 1px solid #e5e5e2; border-bottom: 1px solid #e5e5e2; background: #fafafa; }
         .folder-browser-header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-height: 2.75rem; padding: .45rem .25rem; }
-        .folder-breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; min-width: 0; font-size: .85rem; }
+        .folder-breadcrumbs { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: .25rem; min-width: 0; font-size: .85rem; }
         .folder-breadcrumbs button, .folder-new { 
             border: 0; background: transparent; color: #333; cursor: pointer; font: inherit; 
             min-height: 2.5rem !important; 
             padding: 0 1rem !important;
         }
         .folder-breadcrumbs button:hover, .folder-new:hover { text-decoration: underline; }
+        .folder-breadcrumbs button { max-width: min(100%, 16rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .folder-header-actions .folder-new { flex: none; width: auto; height: 2.125rem; min-height: 2.125rem; margin: 0; padding: .375rem .75rem; border: 1px solid #d0d0d0; border-radius: .5rem; background: #fff; color: #222; font: inherit; cursor: pointer; }
         .folder-new:hover { border-color: #b9b9b5; background: #f0f0f0; text-decoration: none; }
-        .folder-header-actions { display: flex; align-items: center; gap: .4rem; }
+        .folder-header-actions { display: flex; flex: none; align-items: center; gap: .4rem; }
         .folder-entry-main { display: flex; align-items: center; gap: .45rem; width: 100%; border: 0; background: transparent; color: #222; text-align: left; cursor: pointer; font: inherit; }
         .folder-entry-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
         .folder-entry-action { flex: none; padding: .25rem .45rem; border: 1px solid #d0d0d0; border-radius: .35rem; background: #fff; color: #333; cursor: pointer; font-size: .8rem; }
@@ -522,7 +523,7 @@
             const root = document.createElement('button'); root.type = 'button'; root.textContent = 'Home'; root.onclick = () => openFolder(null); breadcrumbs.appendChild(root);
             folderTrail.forEach((folder, index) => {
                 const separator = document.createElement('span'); separator.textContent = '/'; breadcrumbs.appendChild(separator);
-                const button = document.createElement('button'); button.type = 'button'; button.textContent = folder.name; button.onclick = () => openFolder(folder.id, index + 1); breadcrumbs.appendChild(button);
+                const button = document.createElement('button'); button.type = 'button'; button.textContent = folder.name; button.title = folder.name; button.onclick = () => openFolder(folder.id, index + 1); breadcrumbs.appendChild(button);
             });
             updateFolderSelectionToolbar();
         }
