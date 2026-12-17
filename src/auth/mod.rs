@@ -90,6 +90,12 @@ impl SessionStore {
     pub fn get(&self, token: &str) -> Option<Session> {
         self.sessions.lock().ok()?.get(token).cloned()
     }
+    pub fn revoke_user(&self, id: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.retain(|_, session| session.user_id != id);
+        }
+    }
+
     pub fn remove(&self, token: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(token);
@@ -107,6 +113,8 @@ mod tests {
             username: "user".into(),
             password_hash: hash_password("correct horse battery staple").unwrap(),
             auth_version: 7,
+            active: true,
+            deletion_pending: false,
             role: UserRole::User,
             password_change_required: false,
             encrypted_data_key: "unused-in-auth-test".into(),

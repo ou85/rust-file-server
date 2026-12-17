@@ -4,6 +4,8 @@ use crate::{
 };
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
+// Durable ownership between creating a partial file and publishing its metadata.
+const PENDING_BLOBS: TableDefinition<&str, &str> = TableDefinition::new("pending_blobs");
 const FILES: TableDefinition<&str, &str> = TableDefinition::new("files");
 const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
 const USERNAMES: TableDefinition<&str, &str> = TableDefinition::new("usernames");
@@ -29,6 +31,7 @@ impl MetadataStore {
         let transaction = db.begin_write()?;
         {
             let _ = transaction.open_table(FILES)?;
+            let _ = transaction.open_table(PENDING_BLOBS)?;
             let _ = transaction.open_table(USERS)?;
             let _ = transaction.open_table(USERNAMES)?;
             let _ = transaction.open_table(FOLDERS)?;
@@ -526,51 +529,105 @@ impl MetadataStore {
         Ok(Some(user))
     }
 
-    pub fn require_password_change(
-        &self,
-        id: &str,
-    ) -> Result<Option<UserAccount>, Box<dyn std::error::Error>> {
+    pub fn update_account(&self, user: &mut UserAccount) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = self.db.begin_write()?;
-        let mut user = {
-            let users = transaction.open_table(USERS)?;
-            let Some(value) = users.get(id)? else {
-                return Ok(None);
-            };
-            serde_json::from_str::<UserAccount>(value.value())?
-        };
-        user.password_change_required = true;
-        let json = serde_json::to_string(&user)?;
         {
             let mut users = transaction.open_table(USERS)?;
-            users.insert(id, json.as_str())?;
+            let previous: UserAccount = serde_json::from_str(
+                users
+                    .get(user.id.as_str())?
+                    .ok_or("Account missing")?
+                    .value(),
+            )?;
+            if user.username != previous.username
+                || previous.auth_version != user.auth_version
+                || previous.deletion_pending
+            {
+                return Err("Account changed".into());
+            }
+            user.auth_version = previous
+                .auth_version
+                .checked_add(1)
+                .ok_or("Session version exhausted")?;
+            users.insert(user.id.as_str(), serde_json::to_string(user)?.as_str())?;
         }
         transaction.commit()?;
-        Ok(Some(user))
+        Ok(())
     }
 
-    pub fn change_password(
-        &self,
-        id: &str,
-        password_hash: &str,
-    ) -> Result<Option<UserAccount>, Box<dyn std::error::Error>> {
+    pub fn track_blob(&self, id: &str, owner: &str) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = self.db.begin_write()?;
-        let mut user = {
-            let users = transaction.open_table(USERS)?;
-            let Some(value) = users.get(id)? else {
-                return Ok(None);
-            };
-            serde_json::from_str::<UserAccount>(value.value())?
-        };
-        user.password_hash = password_hash.to_owned();
-        user.password_change_required = false;
-        user.auth_version = user.auth_version.saturating_add(1);
-        let json = serde_json::to_string(&user)?;
+        if transaction.open_table(FILES)?.get(id)?.is_some()
+            || transaction
+                .open_table(PENDING_BLOBS)?
+                .insert(id, owner)?
+                .is_some()
         {
-            let mut users = transaction.open_table(USERS)?;
-            users.insert(id, json.as_str())?;
+            return Err("Blob identifier already in use".into());
         }
         transaction.commit()?;
-        Ok(Some(user))
+        Ok(())
+    }
+
+    pub fn pending_blobs(&self) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+        let transaction = self.db.begin_read()?;
+        let table = transaction.open_table(PENDING_BLOBS)?;
+        let mut pending = Vec::new();
+        for entry in table.iter()? {
+            let (id, owner) = entry?;
+            pending.push((id.value().to_owned(), owner.value().to_owned()));
+        }
+        Ok(pending)
+    }
+
+    pub fn forget_blob(&self, id: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let transaction = self.db.begin_write()?;
+        transaction.open_table(PENDING_BLOBS)?.remove(id)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    // The account remains disabled and all ownership records remain available
+    // for retries until every unlink has succeeded.
+    pub fn finish_deletion(
+        &self,
+        owner: &str,
+        blobs: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let transaction = self.db.begin_write()?;
+        {
+            let mut users = transaction.open_table(USERS)?;
+            let account: UserAccount =
+                serde_json::from_str(users.get(owner)?.ok_or("Missing account")?.value())?;
+            if !account.deletion_pending || account.active {
+                return Err("Deletion not pending".into());
+            }
+            let mut files = transaction.open_table(FILES)?;
+            let mut pending = transaction.open_table(PENDING_BLOBS)?;
+            for id in blobs {
+                files.remove(id.as_str())?;
+                pending.remove(id.as_str())?;
+            }
+
+            let mut folders = transaction.open_table(FOLDERS)?;
+            let mut owned = Vec::new();
+            for entry in folders.iter()? {
+                let (key, value) = entry?;
+                let folder: FolderMetadata = serde_json::from_str(value.value())?;
+                if folder.owner_id == owner {
+                    owned.push(key.value().to_owned());
+                }
+            }
+            for key in owned {
+                folders.remove(key.as_str())?;
+            }
+            transaction
+                .open_table(USERNAMES)?
+                .remove(account.username.as_str())?;
+            users.remove(owner)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn legacy_file_count(&self) -> Result<usize, Box<dyn std::error::Error>> {
@@ -584,6 +641,9 @@ impl MetadataStore {
         {
             let mut table = transaction.open_table(FILES)?;
             table.insert(metadata.id.as_str(), json.as_str())?;
+            transaction
+                .open_table(PENDING_BLOBS)?
+                .remove(metadata.id.as_str())?;
         }
         transaction.commit()?;
         Ok(())
@@ -604,8 +664,12 @@ impl MetadataStore {
         let table = transaction.open_table(FILES)?;
         let mut files = Vec::new();
         for entry in table.iter()? {
-            let (_, value) = entry?;
-            files.push(serde_json::from_str(value.value())?);
+            let (key, value) = entry?;
+            let file: FileMetadata = serde_json::from_str(value.value())?;
+            if key.value() != file.id {
+                return Err("File identifier mismatch".into());
+            }
+            files.push(file);
         }
         Ok(files)
     }
@@ -650,4 +714,52 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_database_opens_with_active_users_and_no_pending_deletions() {
+        let dir = std::env::temp_dir().join(format!("rfs-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let config = Config {
+            blobs_dir: dir.join("blobs"),
+            tmp_dir: dir.join("tmp"),
+            metadata_path: dir.join("metadata.redb"),
+            data_dir: dir.clone(),
+            encryption_key: String::new(),
+            bind_address: "127.0.0.1:0".into(),
+        };
+        {
+            let db = Database::create(&config.metadata_path).unwrap();
+            let tx = db.begin_write().unwrap();
+            tx.open_table(FILES).unwrap();
+            tx.open_table(FOLDERS).unwrap();
+            tx.open_table(USERNAMES)
+                .unwrap()
+                .insert("legacy", "old-id")
+                .unwrap();
+            let legacy = serde_json::json!({
+                "id": "old-id", "username": "legacy", "role": "user",
+                "password_hash": "fixture", "auth_version": 3,
+                "password_change_required": false, "encrypted_data_key": "wrapped-fixture"
+            });
+            tx.open_table(USERS)
+                .unwrap()
+                .insert("old-id", legacy.to_string().as_str())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        for _ in 0..2 {
+            let db = MetadataStore::new(&config).unwrap();
+            let user = db.get_user_by_username("legacy").unwrap().unwrap();
+            assert!(user.active && !user.deletion_pending);
+            assert_eq!(user.auth_version, 3);
+            assert_eq!(user.encrypted_data_key, "wrapped-fixture");
+            assert!(db.pending_blobs().unwrap().is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

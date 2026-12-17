@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚙️</text></svg>">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>RSFS</title>
     <style>
         body {font-family: "Roboto", sans-serif;background: #f5f7fa;margin: 0;padding: 2rem;color: #202124;}
@@ -181,9 +182,30 @@
         * { box-sizing: border-box; }
         body { margin: 0; padding: 28px 20px 48px; background: #f7f7f5; color: #161616; }
         .page-shell { width: min(900px, 100%); margin: 0 auto; }
-        .top-bar { align-items: center; margin: 0 0 24px; }
+        html { scroll-padding-top: 88px; }
+        /* Reserve the original slot so the scroll range stays constant. */
+        .top-bar { position: sticky; top: 0; z-index: 10; height: 84px; margin: 0; pointer-events: none; }
+        .header-content {
+            display: flex; align-items: center; gap: 12px; width: 100%; height: 84px;
+            background: #f7f7f5; pointer-events: auto; transition: height .18s, box-shadow .18s;
+        }
+        .brand { flex: 1; min-width: 0; }
+        .brand h1, .brand p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .brand h1 { display: flex; align-items: baseline; transition: font-size .18s; }
+        .brand p { max-height: 24px; transition: opacity .12s, max-height .18s, margin .18s; }
+        #compactUsername { overflow: hidden; text-overflow: ellipsis; opacity: 0; font-weight: 500; transition: opacity .15s; }
+        .top-bar.compact .header-content { height: 60px; box-shadow: 0 5px 6px -6px #0003; }
+        .compact .brand h1 { font-size: 30px; }
+        .compact .brand p { max-height: 0; opacity: 0; margin: 0; }
+        .compact #compactUsername { opacity: 1; }
+        .top-bar .logout-button { flex: none; position: relative; transition: width .18s, height .18s; }
+        .compact .logout-button { width: 36px; height: 36px; }
+        .compact .logout-button::before { content: ""; position: absolute; inset: -6px; }
+        @media (prefers-reduced-motion: reduce) {
+            .top-bar .logout-button, .header-content, .brand h1, .brand p, #compactUsername { transition: none; }
+        }
         .brand h1 { margin: 0; font-size: 34px; line-height: 1.05; font-weight: 700; letter-spacing: -.03em; }
-        .brand p { margin: 7px 0 0; color: #666; font-size: 16px; }
+        .brand p { margin: 4px 0 0; color: #666; font-size: 16px; }
         .logout-button { width: 48px; height: 48px; margin: 0; border: 1px solid #d0d0d0; border-radius: 10px; background: #fff; color: #e34b4b; font-size: 22px; }
         .logout-button:hover { background: #f0f0f0; border-color: #b9b9b5; color: #c93636; }
         .status-card, .files-card { background: #fff; border: 1px solid #d8d8d5; border-radius: 15px; padding: 24px; box-shadow: none; }
@@ -351,14 +373,30 @@
         .image-modal-nav:hover::before { border-color: #65db91; }
         .image-modal-caption { position: absolute; bottom: 0; left: 50%; max-width: 70%; transform: translateX(-50%); overflow: hidden; color: #fff; font-size: .875rem; text-overflow: ellipsis; white-space: nowrap; }
         @media (max-width: 620px) { body { padding: 1.25rem 1rem 2.25rem; } .status-card, .files-card { padding: 1.125rem; } .file-toolbar { gap: .5rem; margin-top: 2rem; } .file-sort { width: 9.375rem; } .file-page-size { width: 6.25rem; } .files-table th, .files-table td { padding-left: .375rem; padding-right: .375rem; } .files-table th:first-child, .files-table td:first-child { width: 2rem; } .files-table th:nth-child(4), .files-table td:nth-child(4) { display: table-cell !important; width: 5rem; } .files-table th:last-child, .files-table td:last-child { width: 4.75rem; padding-left: 0; padding-right: 0; text-align: center; } }
-        @media (max-width: 480px) { .files-table th:nth-child(3), .files-table td:nth-child(3) { display: none; } }
+        body { padding-top: 0; }
+        @media (max-width: 480px) {
+            .files-table th:nth-child(3), .files-table td:nth-child(3) { display: none; }
+            .file-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; }
+            .file-search { grid-column: 1 / -1; }
+            .file-sort, .file-page-size { width: 100%; min-width: 0; }
+            .selection-toolbar { flex-wrap: wrap; }
+            .selection-toolbar:not(.visible) { display: none; }
+            .selection-move { max-width: 100%; }
+            .selection-move select { min-width: 0; }
+            .drop-hint { text-align: center; }
+        }
     </style>
 </head>
 <body>
     <main class="page-shell">
     <header class="top-bar">
-        <div class="brand"><h1>RSFS</h1><p id="appSubtitle">Local Encrypted Storage</p></div>
-        <button type="submit" onclick="logout()" class="logout-button">⏻</button>
+        <div class="header-content">
+            <div class="brand">
+                <h1>RSFS<span id="compactUsername" aria-hidden="true"></span></h1>
+                <p id="appSubtitle">Local Encrypted Storage</p>
+            </div>
+            <button type="button" onclick="logout()" class="logout-button" aria-label="Logout">⏻</button>
+        </div>
     </header>
     <section class="status-card" aria-label="Server status">
         <div class="status-row"><span>Server</span><span class="status-online">online</span></div>
@@ -1212,11 +1250,22 @@
             }
         }
 
+        const topBar = document.querySelector('.top-bar');
+        function updateHeader() {
+            if (window.scrollY > 24) topBar.classList.add('compact');
+            else if (window.scrollY <= 4) topBar.classList.remove('compact');
+        }
+        window.addEventListener('scroll', updateHeader, { passive: true });
+        window.addEventListener('pageshow', updateHeader);
+        updateHeader();
+
         Promise.all([loadFolders(), load(true)]).catch(() => {});
         fetch('/me')
             .then(response => response.ok ? response.json() : null)
             .then(user => {
                 if (user?.username) {
+                    document.getElementById('compactUsername').textContent = '::' + user.username;
+                    document.querySelector('.brand').title = user.username;
                     document.getElementById('appSubtitle').textContent = `Local Encrypted Storage :: ${user.username}`;
                 }
             })

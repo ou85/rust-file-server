@@ -2,9 +2,8 @@ use crate::{
     app::App,
     blob_store,
     domain::{
-        BulkDeleteRequest, ChangePasswordRequest, CreateFolderRequest, CreateUserRequest,
-        FileMetadata, FolderMetadata, LoginRequest, MoveFilesRequest, RenameFolderRequest,
-        RenameUserRequest, UserAccount, UserInfo, UserRole,
+        BulkDeleteRequest, ChangePasswordRequest, CreateFolderRequest, FileMetadata,
+        FolderMetadata, LoginRequest, MoveFilesRequest, RenameFolderRequest, UserAccount, UserRole,
     },
 };
 use axum::{
@@ -25,6 +24,7 @@ use std::{cmp::Reverse, sync::Arc};
 use axum::body::Body;
 
 use serde_json::json;
+mod admin;
 mod error;
 use axum::http::HeaderValue;
 use error::{ApiError, ApiResult};
@@ -91,31 +91,69 @@ pub fn create_router(state: Arc<App>) -> Router {
         )
         .route("/logout", post(logout))
         .route("/health", get(health))
-        .route("/storage", get(storage_stats))
         .route("/me", get(current_user))
-        .route("/folders", get(list_folders).post(create_folder))
-        .route("/folders/{id}", put(rename_folder).delete(delete_folder))
-        .route("/admin/users", get(list_users).post(create_user))
-        .route("/admin/users/{id}/name", put(rename_user))
+        .route(
+            "/admin/users",
+            get(admin::list_users).post(admin::create_user),
+        )
+        .route(
+            "/admin/users/{id}",
+            axum::routing::patch(admin::update_user).delete(admin::delete_user),
+        )
+        .route("/admin/users/{id}/name", put(admin::rename_user))
         .route(
             "/admin/users/{id}/request-password-change",
-            post(request_password_change),
+            post(admin::request_password_change),
         )
         .route("/assets/icons/{name}", get(icon))
-        .route("/files", get(list_files).delete(delete_files))
-        .route("/files/move", post(move_files))
-        .route("/files/{id}", get(get_file))
-        .route("/files/upload", post(upload_files))
-        .route("/uploads/{id}/cancel", post(cancel_upload))
-        .layer(DefaultBodyLimit::disable())
-        .route("/files/{id}", delete(delete_file))
-        .route("/files/{id}/open", get(open_file))
-        .route("/files/{id}/player", get(video_player))
-        .route("/files/{id}/stream", get(stream_file))
-        .route("/files/{id}/download", get(download_file))
+        .merge(
+            Router::new()
+                .route("/storage", get(storage_stats))
+                .route("/folders", get(list_folders).post(create_folder))
+                .route("/folders/{id}", put(rename_folder).delete(delete_folder))
+                .route("/files", get(list_files).delete(delete_files))
+                .route("/files/move", post(move_files))
+                .route("/files/{id}", get(get_file))
+                .route("/files/upload", post(upload_files))
+                .route("/uploads/{id}/cancel", post(cancel_upload))
+                .layer(DefaultBodyLimit::disable())
+                .route("/files/{id}", delete(delete_file))
+                .route("/files/{id}/open", get(open_file))
+                .route("/files/{id}/player", get(video_player))
+                .route("/files/{id}/stream", get(stream_file))
+                .route("/files/{id}/download", get(download_file))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    file_operation,
+                )),
+        )
         .fallback(|| async { ApiError::NotFound("Page not found") })
         .layer(axum::middleware::from_fn(error::browser_error_pages))
         .with_state(state)
+}
+
+async fn file_operation(
+    State(app): State<Arc<App>>,
+    jar: CookieJar,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> ApiResult<Response> {
+    use futures::StreamExt;
+    let (mut handler, mut stream) = {
+        let mut accounts = app.accounts.lock().await;
+        let user = active_user(&jar, &app)?;
+        accounts.entry(user.id).or_default().subscribe()
+    };
+    let response = tokio::select! {
+        biased;
+        _ = handler.changed() => return Err(ApiError::Forbidden),
+        response = next.run(request) => response,
+    };
+    let (parts, body) = response.into_parts();
+    let data = body
+        .into_data_stream()
+        .take_until(async move { stream.changed().await });
+    Ok(Response::from_parts(parts, Body::from_stream(data)))
 }
 
 async fn health() -> &'static str {
@@ -212,100 +250,6 @@ async fn delete_folder(
         return Err(ApiError::NotFound("Folder not found"));
     }
     Ok(Json(json!({"deleted": true, "id": id})))
-}
-
-async fn list_users(jar: CookieJar, State(app): State<Arc<App>>) -> ApiResult<Json<Vec<UserInfo>>> {
-    require_admin(&jar, &app)?;
-    let users = app
-        .metadata
-        .list_users()
-        .map_err(|error| ApiError::internal("List users", error))?;
-    Ok(Json(users.iter().map(UserInfo::from).collect()))
-}
-
-async fn create_user(
-    jar: CookieJar,
-    State(app): State<Arc<App>>,
-    request: Result<Json<CreateUserRequest>, JsonRejection>,
-) -> ApiResult<(StatusCode, Json<UserInfo>)> {
-    require_admin(&jar, &app)?;
-    let Json(request) = request.map_err(|error| ApiError::RequestRejected {
-        status: error.status(),
-        message: error.body_text(),
-    })?;
-    crate::auth::validate_username(&request.username)
-        .map_err(|message| ApiError::BadRequest(message.into()))?;
-    let user = UserAccount {
-        id: uuid::Uuid::new_v4().to_string(),
-        username: request.username,
-        password_hash: crate::auth::hash_password(&request.password)
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?,
-        auth_version: 1,
-        role: UserRole::User,
-        password_change_required: true,
-        encrypted_data_key: app
-            .crypto
-            .create_wrapped_user_key()
-            .map_err(|error| ApiError::internal("Create user encryption key", error))?,
-    };
-    app.metadata
-        .create_user(&user)
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    tracing::info!(username = %user.username, "User account created");
-    Ok((StatusCode::CREATED, Json(UserInfo::from(&user))))
-}
-
-async fn rename_user(
-    jar: CookieJar,
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-    request: Result<Json<RenameUserRequest>, JsonRejection>,
-) -> ApiResult<Json<UserInfo>> {
-    require_admin(&jar, &app)?;
-    let Json(request) = request.map_err(|error| ApiError::RequestRejected {
-        status: error.status(),
-        message: error.body_text(),
-    })?;
-    crate::auth::validate_username(&request.username)
-        .map_err(|message| ApiError::BadRequest(message.into()))?;
-    let user = app
-        .metadata
-        .get_user(&id)
-        .map_err(|error| ApiError::internal("Read user account", error))?
-        .ok_or(ApiError::NotFound("User not found"))?;
-    if user.role == UserRole::Admin {
-        return Err(ApiError::Forbidden);
-    }
-    let user = app
-        .metadata
-        .rename_user(&id, &request.username)
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?
-        .ok_or(ApiError::NotFound("User not found"))?;
-    tracing::info!(user_id = %id, username = %user.username, "User account renamed");
-    Ok(Json(UserInfo::from(&user)))
-}
-
-async fn request_password_change(
-    jar: CookieJar,
-    State(app): State<Arc<App>>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<UserInfo>> {
-    require_admin(&jar, &app)?;
-    let user = app
-        .metadata
-        .get_user(&id)
-        .map_err(|error| ApiError::internal("Read user account", error))?
-        .ok_or(ApiError::NotFound("User not found"))?;
-    if user.role == UserRole::Admin {
-        return Err(ApiError::Forbidden);
-    }
-    let user = app
-        .metadata
-        .require_password_change(&id)
-        .map_err(|error| ApiError::internal("Request password change", error))?
-        .ok_or(ApiError::NotFound("User not found"))?;
-    tracing::info!(user_id = %id, "Password change requested");
-    Ok(Json(UserInfo::from(&user)))
 }
 
 async fn icon(
@@ -410,7 +354,7 @@ pub async fn root(jar: CookieJar, State(app): State<Arc<App>>) -> impl IntoRespo
         .get("rfs_session")
         .and_then(|cookie| app.current_user(cookie.value()).ok().flatten())
     {
-        Some(account) if account.role == UserRole::User && account.password_change_required => {
+        Some(account) if account.password_change_required => {
             Redirect::to("/change-password").into_response()
         }
         Some(account) if account.role == UserRole::User => {
@@ -429,7 +373,7 @@ async fn login_page() -> Html<&'static str> {
 
 async fn change_password_page(jar: CookieJar, State(app): State<Arc<App>>) -> impl IntoResponse {
     match session_user(&jar, &app) {
-        Ok(account) if account.role == UserRole::User && account.password_change_required => {
+        Ok(account) if account.password_change_required => {
             Html(include_str!("../../assets/change_password.html")).into_response()
         }
         Ok(_) => Redirect::to("/").into_response(),
@@ -443,7 +387,7 @@ async fn change_password(
     request: Result<Json<ChangePasswordRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
     let account = session_user(&jar, &app)?;
-    if account.role != UserRole::User || !account.password_change_required {
+    if !account.password_change_required {
         return Err(ApiError::Forbidden);
     }
     let Json(request) = request.map_err(|error| ApiError::RequestRejected {
@@ -455,18 +399,21 @@ async fn change_password(
     }
     let hash = crate::auth::hash_password(&request.password)
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    let account = app
-        .metadata
-        .change_password(&account.id, &hash)
-        .map_err(|error| ApiError::internal("Change password", error))?
-        .ok_or(ApiError::Forbidden)?;
+    let _accounts = app.accounts.lock().await;
+    let mut account = session_user(&jar, &app)?;
+    if !account.password_change_required {
+        return Err(ApiError::Forbidden);
+    }
+    account.password_hash = hash;
+    account.password_change_required = false;
+    app.metadata
+        .update_account(&mut account)
+        .map_err(|error| ApiError::internal("Change password", error))?;
+    app.sessions.revoke_user(&account.id);
     let token = app
         .sessions
         .create(&account)
         .map_err(|error| ApiError::internal("Create replacement session", error))?;
-    if let Some(old) = jar.get("rfs_session") {
-        app.sessions.remove(old.value());
-    }
     tracing::info!(user_id = %account.id, "Password changed");
     Ok((
         StatusCode::OK,
@@ -490,8 +437,24 @@ async fn login(
         .metadata
         .get_user_by_username(&req.username)
         .map_err(|error| ApiError::internal("Read user account", error))?;
-    match account.filter(|account| crate::auth::verify_password(&req.password, account)) {
+    match account.filter(|account| {
+        account.active
+            && !account.deletion_pending
+            && crate::auth::verify_password(&req.password, account)
+    }) {
         Some(account) => {
+            let _accounts = app.accounts.lock().await;
+            let account = app
+                .metadata
+                .get_user(&account.id)
+                .map_err(|error| ApiError::internal("Check login", error))?
+                .filter(|current| {
+                    current.active
+                        && !current.deletion_pending
+                        && current.username == req.username
+                        && current.auth_version == account.auth_version
+                })
+                .ok_or(ApiError::Unauthorized)?;
             tracing::info!(username = %account.username, role = ?account.role, "Login succeeded");
             let token = app
                 .sessions
@@ -813,6 +776,9 @@ async fn upload_files(
             return Err(ApiError::Conflict("A file with this name already exists"));
         }
         let id = crate::domain::id::id_16();
+        app.metadata
+            .track_blob(&id, &user.id)
+            .map_err(|error| ApiError::internal("Track pending upload", error))?;
         // Keep track immediately so cancellation or a disconnected client removes partial data.
         // SAFETY: this guard owns the upload lifecycle until the metadata transaction commits.
         let mut cleanup = UploadCleanup {
@@ -1022,13 +988,8 @@ impl Drop for UploadCleanup {
     fn drop(&mut self) {
         if !self.keep_files {
             for id in &self.blob_ids {
-                if let Err(error) = self.app.storage.delete_tmp_file(id) {
-                    tracing::warn!(file_id = %id, error = %error, "Could not remove cancelled upload temporary file");
-                }
-                if let Err(error) = self.app.storage.delete_file(id)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(file_id = %id, error = %error, "Could not remove cancelled upload blob");
+                if let Err(error) = self.app.discard_upload(id) {
+                    tracing::warn!(file_id = %id, %error, "Could not remove cancelled upload");
                 }
             }
         }
@@ -1076,9 +1037,10 @@ fn require_user(jar: &CookieJar, app: &App) -> ApiResult<()> {
     active_user(jar, app).map(|_| ())
 }
 
-fn require_admin(jar: &CookieJar, app: &App) -> ApiResult<()> {
-    (session_user(jar, app)?.role == UserRole::Admin)
-        .then_some(())
+fn require_admin(jar: &CookieJar, app: &App) -> ApiResult<UserAccount> {
+    let account = session_user(jar, app)?;
+    (account.role == UserRole::Admin && !account.password_change_required)
+        .then_some(account)
         .ok_or(ApiError::Forbidden)
 }
 
@@ -1282,6 +1244,7 @@ fn percent_encode_filename(filename: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod accounts;
     use super::*;
     use crate::{
         auth::hash_password,
@@ -1313,6 +1276,8 @@ mod tests {
                 username: "user".into(),
                 password_hash: hash_password("test-password").unwrap(),
                 auth_version: 1,
+                active: true,
+                deletion_pending: false,
                 role: UserRole::User,
                 password_change_required: false,
                 encrypted_data_key: app.crypto.create_wrapped_user_key().unwrap(),
@@ -1836,6 +1801,8 @@ mod tests {
             username: "other".into(),
             password_hash: hash_password("test-password").unwrap(),
             auth_version: 1,
+            active: true,
+            deletion_pending: false,
             role: UserRole::User,
             password_change_required: false,
             encrypted_data_key: app.crypto.create_wrapped_user_key().unwrap(),
@@ -2048,6 +2015,8 @@ mod tests {
             username: "bob".into(),
             password_hash: hash_password("temporary-password").unwrap(),
             auth_version: 1,
+            active: true,
+            deletion_pending: false,
             role: UserRole::User,
             password_change_required: true,
             encrypted_data_key: app.crypto.create_wrapped_user_key().unwrap(),
@@ -2133,6 +2102,8 @@ mod tests {
                 username: "second".into(),
                 password_hash: hash_password("second-user-password").unwrap(),
                 auth_version: 1,
+                active: true,
+                deletion_pending: false,
                 role: UserRole::User,
                 password_change_required: false,
                 encrypted_data_key: app.crypto.create_wrapped_user_key().unwrap(),

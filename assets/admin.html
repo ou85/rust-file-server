@@ -10,32 +10,266 @@
     header { display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:1.5rem; }
     h1 { margin:0; font-size:2rem; } header p { margin:.25rem 0 0; color:#666; }
     .card { background:#fff; border:1px solid #d8d8d5; border-radius:.9rem; padding:1.5rem; }
-    h2 { margin:0 0 1rem; font-size:1.2rem; } form { display:grid; grid-template-columns:1fr 1fr auto; gap:.65rem; margin-bottom:1.2rem; }
-    input, button { min-height:2.4rem; border:1px solid #b9b9b5; border-radius:.5rem; padding:.45rem .7rem; font:inherit; }
+    h2 { margin:0 0 1rem; font-size:1.2rem; } form { display:grid; grid-template-columns:1fr 1fr auto auto; gap:.65rem; margin-bottom:1.2rem; }
+    input, button, select { min-width:0; min-height:2.4rem; border:1px solid #b9b9b5; border-radius:.5rem; padding:.45rem .7rem; font:inherit; }
     button { background:#fff; cursor:pointer; } button:hover { background:#f1f1ef; } .primary { background:#43a563; color:#fff; border-color:#348b50; } .primary:hover { background:#378f54; }
-    .logout { color:#b33b3b; } table { width:100%; border-collapse:collapse; } th,td { padding:.75rem .25rem; text-align:left; border-top:1px solid #e5e5e2; } th { color:#666; font-size:.82rem; font-weight:500; } td:last-child { text-align:right; white-space:nowrap; }
+    .logout { flex:none; color:#b33b3b; } table { width:100%; border-collapse:collapse; } th,td { padding:.75rem .25rem; text-align:left; border-top:1px solid #e5e5e2; } th { color:#666; font-size:.82rem; font-weight:500; } td:last-child { text-align:right; white-space:nowrap; }
     .status { color:#666; font-size:.88rem; } .required { color:#b06a16; } .message { min-height:1.3rem; color:#b33b3b; margin:.6rem 0 0; font-size:.9rem; }
-    @media (max-width: 36rem) { form { grid-template-columns:1fr; } th:nth-child(2),td:nth-child(2) { display:none; } }
+    select { background:white; }
+    .message:empty { display:none; }
+    .danger { color:#b33b3b; }
+    .danger.primary { background:#b33b3b; border-color:#963333; color:white; }
+    button:disabled { opacity:.5; cursor:default; }
+    td:first-child, dialog { overflow-wrap:anywhere; }
+    td:first-child { max-width:12rem; font-weight:600; }
+    td:last-child button + button { margin-left:.4rem; }
+    .muted { display:block; color:#666; font-size:.85rem; font-weight:400; }
+    .active { color:#247642; }
+    dialog { width:min(26rem, 94vw); padding:1.5rem; border:1px solid #d8d8d5; border-radius:.9rem; color:inherit; }
+    dialog::backdrop { background:#0005; }
+    dialog form { grid-template-columns:1fr; margin:0; }
+    dialog label { display:grid; gap:.4rem; }
+    dialog footer { display:flex; justify-content:flex-end; gap:.5rem; }
+    dialog p { margin:0 0 .6rem; }
+    [hidden] { display:none; }
+    @media (max-width: 48rem) {
+      form { grid-template-columns:1fr; }
+      .card { padding:1rem; }
+      thead { display:none; }
+      table, tbody { display:block; }
+      tr { display:grid; gap:.4rem; padding:1rem 0; border-top:1px solid #ddd; }
+      td { display:flex; justify-content:space-between; gap:.5rem; padding:0; border:none; }
+      td[data-label]::before { content:attr(data-label); color:#666; }
+      td:first-child { max-width:none; display:block; }
+      td:last-child { justify-content:flex-start; margin-top:.35rem; flex-wrap:wrap; }
+    }
   </style>
 </head>
 <body>
 <main>
   <header><div><h1>RSFS</h1><p>Administrator Control Panel</p></div><button class="logout" onclick="logout()">Log out</button></header>
   <section class="card"><h2>Users</h2>
-    <form id="create-user"><input id="username" required minlength="3" maxlength="64" placeholder="Username" autocomplete="off"><input id="password" required minlength="8" type="password" placeholder="Temporary password" autocomplete="new-password"><button class="primary">Create user</button></form>
-    <table><thead><tr><th>Name</th><th>Role</th><th>Status</th><th style="text-align: right;">Actions</th></tr></thead><tbody id="users"></tbody></table>
+    <form id="create-user">
+      <input id="username" required minlength="3" maxlength="64" placeholder="Username" aria-label="Username" autocomplete="off">
+      <input id="password" required minlength="8" type="password" placeholder="Temporary password" aria-label="Temporary password" autocomplete="new-password">
+      <select id="role" aria-label="Role"><option value="user">User</option><option value="admin">Administrator</option></select>
+      <button class="primary">Create user</button>
+    </form>
     <div id="message" class="message" role="status"></div>
+    <table>
+      <thead><tr><th>Name</th><th>Role</th><th>Status</th><th>Files</th><th>Size</th><th style="text-align:right">Actions</th></tr></thead>
+      <tbody id="users"></tbody>
+    </table>
   </section>
 </main>
+<dialog id="manage" aria-labelledby="manage-title">
+  <form id="edit">
+    <h2 id="manage-title"></h2>
+    <label>Action
+      <select id="action">
+        <option value="rename">Rename</option>
+        <option value="role">Change role</option>
+        <option value="reset">Reset password</option>
+        <option value="require">Require password change</option>
+        <option value="active">Deactivate</option>
+      </select>
+    </label>
+    <label id="name-field">New username<input id="new-name" required minlength="3" maxlength="64"></label>
+    <label id="password-field">Temporary password<input id="new-password" type="password" autocomplete="new-password" required minlength="8"></label>
+    <p id="consequence"></p>
+    <div class="message" role="alert"></div>
+    <footer><button type="button" data-cancel>Cancel</button><button class="primary">Save</button></footer>
+  </form>
+</dialog>
+<dialog id="deletion" aria-labelledby="delete-title">
+  <form id="remove">
+    <h2 id="delete-title"></h2>
+    <p id="usage"></p>
+    <p class="danger">This permanently deletes the account, folders, files and encryption key. This cannot be undone.</p>
+    <label>Type the username to confirm<input id="confirmation" autocomplete="off" required></label>
+    <div class="message" role="alert"></div>
+    <footer><button type="button" data-cancel>Cancel</button><button id="confirm-delete" class="danger primary" disabled>Delete user</button></footer>
+  </form>
+</dialog>
 <script>
-const message = document.getElementById('message');
-function showMessage(value='') { message.textContent = value; }
-async function request(url, options={}) { const response = await fetch(url, options); if (!response.ok) { let text='Request failed'; try { text=(await response.json()).error || text; } catch {} throw new Error(text); } return response.status === 204 ? null : response.json(); }
-function button(label, action) { const element=document.createElement('button'); element.type='button'; element.textContent=label; element.onclick=action; return element; }
-function row(user) { const tr=document.createElement('tr'); const name=document.createElement('td'); name.textContent=user.username; const role=document.createElement('td'); role.textContent=user.role === 'admin' ? 'Administrator' : 'User'; const status=document.createElement('td'); status.className='status' + (user.password_change_required ? ' required' : ''); status.textContent=user.password_change_required ? 'Password change required' : 'Active'; const actions=document.createElement('td'); if (user.role === 'user') { actions.append(button('Rename', async () => { const username=prompt('New username:', user.username); if (!username || username===user.username) return; try { await request(`/admin/users/${encodeURIComponent(user.id)}/name`, {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({username})}); await load(); } catch(error) { showMessage(error.message); }})); actions.append(document.createTextNode(' ')); actions.append(button('Require password change', async () => { try { await request(`/admin/users/${encodeURIComponent(user.id)}/request-password-change`, {method:'POST'}); await load(); } catch(error) { showMessage(error.message); }})); } else { actions.textContent='Protected'; } tr.append(name,role,status,actions); return tr; }
-async function load() { try { const users=await request('/admin/users'); const body=document.getElementById('users'); body.replaceChildren(...users.map(row)); showMessage(); } catch(error) { showMessage(error.message); } }
-document.getElementById('create-user').onsubmit=async event => { event.preventDefault(); const username=document.getElementById('username'); const password=document.getElementById('password'); try { await request('/admin/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:username.value,password:password.value})}); event.target.reset(); await load(); } catch(error) { showMessage(error.message); } };
-async function logout() { await fetch('/logout',{method:'POST'}); location.href='/login'; }
+const byId = id => document.getElementById(id);
+const manage = byId('manage');
+const deletion = byId('deletion');
+const action = byId('action');
+const confirmation = byId('confirmation');
+let selected;
+
+async function request(url, method = 'GET', data) {
+  const options = {method};
+  if (data) {
+    options.headers = {'Content-Type': 'application/json'};
+    options.body = JSON.stringify(data);
+  }
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    if (response.status === 403) location.replace('/');
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.error || 'Request failed');
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+function button(label, onClick) {
+  const element = document.createElement('button');
+  element.type = 'button';
+  element.textContent = label;
+  element.onclick = onClick;
+  return element;
+}
+
+function size(bytes) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let index = 0;
+  while (bytes >= 1024 && index < units.length - 1) {
+    bytes /= 1024;
+    index++;
+  }
+  return bytes.toLocaleString(undefined, {maximumFractionDigits: 2}) + ' ' + units[index];
+}
+
+function row(user) {
+  const tr = document.createElement('tr');
+  function cell(text, label) {
+    const td = tr.insertCell();
+    td.textContent = text;
+    if (label) td.dataset.label = label;
+    return td;
+  }
+  const name = cell(user.username + (user.current ? ' (you)' : ''));
+  if (user.password_change_required && !user.deletion_pending) {
+    const note = document.createElement('span');
+    note.className = 'muted';
+    note.textContent = 'Password change required';
+    name.append(note);
+  }
+  cell(user.role === 'admin' ? 'Administrator' : 'User', 'Role');
+  const status = cell(user.active ? 'Active' : 'Inactive', 'Status');
+  status.className = user.active ? 'active' : 'status';
+  if (user.deletion_pending) {
+    status.textContent = 'Deletion pending';
+    status.className = 'required';
+  }
+  cell(user.file_count.toLocaleString(), 'Files');
+  cell(size(user.total_bytes), 'Size').title = user.total_bytes.toLocaleString() + ' bytes';
+  const actions = cell('');
+  if (!user.deletion_pending) actions.append(button('Manage', () => editUser(user)));
+  if (!user.current) {
+    const remove = button(user.deletion_pending ? 'Retry deletion' : 'Delete', () => deleteUser(user));
+    remove.className = 'danger';
+    actions.append(remove);
+  }
+  return tr;
+}
+
+async function load() {
+  try {
+    const users = await request('/admin/users');
+    byId('users').replaceChildren(...users.map(row));
+    byId('message').textContent = '';
+  } catch (error) {
+    byId('message').textContent = error.message;
+  }
+}
+
+function editUser(user) {
+  selected = user;
+  action.value = 'rename';
+  byId('new-name').value = user.username;
+  const activation = action.querySelector('[value="active"]');
+  activation.disabled = user.current;
+  activation.textContent = user.active ? 'Deactivate' : 'Activate';
+  byId('manage-title').textContent = 'Manage ' + user.username;
+  action.onchange();
+  manage.showModal();
+}
+
+action.onchange = () => {
+  const targetRole = selected.role === 'admin' ? 'User' : 'Administrator';
+  const descriptions = {
+    rename: 'The account keeps its files and password.',
+    role: 'Change role to ' + targetRole + '? The account will be signed out. Only users can open the file browser.',
+    require: 'Sign out all sessions and require a password change at the next login.',
+    reset: 'Sign out all sessions. The temporary password must be changed at the next login.',
+    active: selected.active ? 'Sign out all sessions and block access. Files and credentials are preserved.' : 'Restore access with the existing credentials.'
+  };
+  byId('consequence').textContent = descriptions[action.value];
+  byId('name-field').hidden = byId('new-name').disabled = action.value !== 'rename';
+  byId('password-field').hidden = byId('new-password').disabled = action.value !== 'reset';
+  byId('new-password').value = '';
+  manage.querySelector('.message').textContent = '';
+};
+
+function deleteUser(user) {
+  selected = user;
+  byId('delete-title').textContent = 'Delete ' + user.username + '?';
+  byId('usage').textContent = user.file_count + ' files · ' + user.total_bytes.toLocaleString() + ' bytes';
+  confirmation.value = '';
+  confirmation.oninput();
+  deletion.querySelector('.message').textContent = '';
+  deletion.showModal();
+  confirmation.focus();
+}
+
+confirmation.oninput = () => {
+  byId('confirm-delete').disabled = confirmation.value !== selected.username;
+};
+
+function submit(form, save) {
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const dialog = form.closest('dialog');
+    const message = dialog ? dialog.querySelector('.message') : byId('message');
+    const submitButton = form.querySelector('.primary');
+    if (submitButton.disabled) return;
+    submitButton.disabled = true;
+    try {
+      await save();
+      form.reset();
+      dialog?.close();
+      await load();
+    } catch (error) {
+      message.textContent = error.message;
+      if (dialog === deletion) await load();
+    } finally {
+      submitButton.disabled = false;
+      if (dialog === deletion) confirmation.oninput();
+    }
+  };
+}
+
+submit(byId('create-user'), () => request('/admin/users', 'POST', {
+  username: byId('username').value, password: byId('password').value, role: byId('role').value
+}));
+
+submit(byId('edit'), async () => {
+  const url = '/admin/users/' + encodeURIComponent(selected.id);
+  switch (action.value) {
+    case 'rename': return request(url + '/name', 'PUT', {username: byId('new-name').value});
+    case 'role': await request(url, 'PATCH', {role: selected.role === 'admin' ? 'user' : 'admin'}); break;
+    case 'require': await request(url + '/request-password-change', 'POST'); break;
+    case 'reset': await request(url, 'PATCH', {password: byId('new-password').value}); break;
+    case 'active': await request(url, 'PATCH', {active: !selected.active}); break;
+  }
+  if (selected.current) location.replace('/login');
+});
+
+submit(byId('remove'), () => request('/admin/users/' + encodeURIComponent(selected.id), 'DELETE', {
+  username: confirmation.value
+}));
+
+for (const cancel of document.querySelectorAll('[data-cancel]')) {
+  cancel.onclick = () => cancel.closest('dialog').close();
+}
+manage.onclose = () => { byId('new-password').value = ''; };
+async function logout() {
+  await fetch('/logout', {method:'POST'});
+  location.href = '/login';
+}
 load();
 </script>
 </body></html>

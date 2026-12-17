@@ -48,11 +48,11 @@ src/
 
 - [x] Integrate Redb
 - [x] Store file metadata
-- [ ] Store user information
+- [x] Store user information
 
 ### Security
 
-- [ ] Password hashing with Argon2
+- [x] Password hashing with Argon2
 - [x] File encryption using AES-GCM
 - [x] User authentication
 
@@ -67,7 +67,7 @@ src/
 
 - [x] Web interface
 - [ ] File sharing links
-- [ ] Multi-user support
+- [x] Multi-user support
 - [ ] Docker deployment
 
 ## Running
@@ -125,7 +125,6 @@ RFS_ENCRYPTION_KEY='your-base64-key' cargo build --release
 The key is embedded into the resulting binary and is not needed in the runtime
 `.env` file. Anyone who can extract strings or inspect the binary may be able to
 recover this key, so protect the binary like a secret.
-```
 
 ### First start and administrator account
 
@@ -140,11 +139,67 @@ The command asks for an administrator name (default: `admin`) and a password twi
 Passwords are stored as Argon2id hashes in `metadata.redb` and must contain at least
 8 characters. A normal server start refuses to run until this step is complete.
 
-The administrator creates regular users in the administration panel. Each regular
-user receives an independent random data-encryption key; files are visible and
-decryptable only for their owner. A newly created user must change the temporary
-password after their first login. Files from an older single-user database are kept
-on disk but intentionally have no owner and are not shown to any new account.
+### Accounts and file access
+
+Sign in as an administrator and open **Users**. Enter a unique username, a
+temporary password and a role. Names are case-sensitive and accept 3–64 ASCII
+letters, digits, dots, underscores and hyphens. New accounts are active. Both
+roles must replace their temporary password before using protected features.
+
+- **User** opens the file browser. Its header stays visible while scrolling
+  and switches to `RSFS::username` with the logout button. Returning to the top
+  restores the full header. The transition respects reduced-motion settings.
+- **Administrator** opens the control panel. The list shows role, activity,
+  file count and the sum of original file sizes across all folders. The totals
+  exclude incomplete uploads and encryption overhead.
+
+Choose **Manage** to rename an account, switch roles, set a new temporary
+password, require a password change or toggle access. Renaming keeps the current
+sessions. Role and password changes, a password-change requirement and
+deactivation revoke sessions and stop transfers. The user ID and wrapped
+encryption key survive these changes. A user promoted to administrator can
+access their files again after returning to the User role.
+
+**Deactivate** blocks login and protected requests. Files, folders and
+credentials are kept. **Activate** allows a fresh login with the existing
+credentials. Earlier sessions stay invalid. Administrators cannot deactivate
+or delete themselves. At least one active administrator must remain.
+
+### Permanent deletion and recovery
+
+Choose **Delete**, review the username, file count and total bytes, then type
+the exact username. This permanently removes the account, its wrapped key,
+folders, file metadata, encrypted blobs and partial uploads. Use deactivation
+when access may need to be restored.
+
+The server stops admitting new operations for the account, cancels running
+transfers and waits for handlers to exit. It durably marks the account inactive
+and pending deletion before removing blobs by owner ID. After the filesystem
+changes are synced, one Redb transaction removes the metadata and account.
+A failed cleanup leaves the account blocked and its name reserved. Some files
+may already be gone. Resolve the reported storage problem, refresh **Users**
+and choose **Retry deletion**. Startup also retries pending deletions. Already
+removed files count as complete.
+
+Existing Redb accounts default to active. The server creates the
+`pending_blobs` table on opening the database to track incomplete uploads by
+blob ID and owner ID. Existing installations use their original data directory
+and embedded key without reinitialization. Legacy files without an owner stay
+unassigned and outside user deletion.
+
+### Administration API
+
+All routes below require an active administrator session with the password
+change completed. Send JSON for requests with a body.
+
+| Method and route | Request or result |
+| --- | --- |
+| `GET /admin/users` | Public account fields, `current`, `file_count` and `total_bytes` |
+| `POST /admin/users` | `username`, `password` and optional `role` (defaults to `user`) |
+| `PUT /admin/users/{id}/name` | `username` |
+| `PATCH /admin/users/{id}` | One field per request, `role` (`admin` or `user`), `active` (boolean) or `password` (temporary) |
+| `POST /admin/users/{id}/request-password-change` | Revoke sessions and require a new password |
+| `DELETE /admin/users/{id}` | Current `username` as confirmation. HTTP 204 after cleanup. Retry with the same ID and name if `deletion_pending` is true. |
 
 `hashgen` remains available only as a standalone utility:
 

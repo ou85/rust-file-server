@@ -42,12 +42,14 @@ pub struct BulkDeleteRequest {
 
 #[derive(Deserialize)]
 pub struct CreateUserRequest {
+    #[serde(default)]
+    pub role: UserRole,
     pub username: String,
     pub password: String,
 }
 
 #[derive(Deserialize)]
-pub struct RenameUserRequest {
+pub struct UsernameRequest {
     pub username: String,
 }
 
@@ -74,10 +76,11 @@ pub struct MoveFilesRequest {
     pub folder_id: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UserRole {
     Admin,
+    #[default]
     User,
 }
 
@@ -87,13 +90,31 @@ pub struct UserAccount {
     pub username: String,
     pub password_hash: String,
     pub auth_version: u64,
+    #[serde(default = "default_active")]
+    pub active: bool,
+    #[serde(default)]
+    pub deletion_pending: bool,
     pub role: UserRole,
     pub password_change_required: bool,
     pub encrypted_data_key: String,
 }
 
+fn default_active() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserUpdate {
+    Role(UserRole),
+    Active(bool),
+    Password(String),
+}
+
 #[derive(Serialize)]
 pub struct UserInfo {
+    pub active: bool,
+    pub deletion_pending: bool,
     pub id: String,
     pub username: String,
     pub role: UserRole,
@@ -103,6 +124,8 @@ pub struct UserInfo {
 impl From<&UserAccount> for UserInfo {
     fn from(account: &UserAccount) -> Self {
         Self {
+            active: account.active,
+            deletion_pending: account.deletion_pending,
             id: account.id.clone(),
             username: account.username.clone(),
             role: account.role,

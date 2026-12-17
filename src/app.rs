@@ -21,6 +21,28 @@ use std::{
     time::Instant,
 };
 
+use tokio::sync::watch;
+
+#[derive(Default)]
+pub struct AccountOperations {
+    handlers: watch::Sender<()>,
+    streams: watch::Sender<()>,
+}
+
+impl AccountOperations {
+    pub fn subscribe(&self) -> (watch::Receiver<()>, watch::Receiver<()>) {
+        (self.handlers.subscribe(), self.streams.subscribe())
+    }
+
+    pub async fn cancel(&self) {
+        self.handlers.send_replace(());
+        self.streams.send_replace(());
+        // A handler holds its receiver through UploadCleanup. A stalled download
+        // may never be polled again, so its body checks cancellation separately.
+        self.handlers.closed().await;
+    }
+}
+
 struct UploadState {
     owner_id: String,
     cancelled: bool,
@@ -34,6 +56,8 @@ pub struct App {
     pub metadata: MetadataStore,
     pub crypto: Crypto,
     pub sessions: SessionStore,
+    // Serialize account changes, session issuance and admission of file operations.
+    pub accounts: tokio::sync::Mutex<HashMap<String, AccountOperations>>,
     uploads: Mutex<HashMap<String, UploadState>>,
 }
 
@@ -69,6 +93,8 @@ impl App {
             username: admin_username.to_owned(),
             password_hash: hash_password(admin_password)?,
             auth_version: 1,
+            active: true,
+            deletion_pending: false,
             role: UserRole::Admin,
             password_change_required: false,
             encrypted_data_key: crypto.create_wrapped_user_key()?,
@@ -100,7 +126,11 @@ impl App {
         let Some(account) = self.metadata.get_user(&user_id)? else {
             return Ok(None);
         };
-        Ok((account.role == role && account.auth_version == auth_version).then_some(account))
+        Ok((account.active
+            && !account.deletion_pending
+            && account.role == role
+            && account.auth_version == auth_version)
+            .then_some(account))
     }
 
     pub fn user_crypto(&self, user: &UserAccount) -> Result<Crypto, Box<dyn std::error::Error>> {
@@ -147,14 +177,81 @@ impl App {
             Err(e) => tracing::warn!(error = %e, "Orphaned blob cleanup failed"),
         }
 
-        Ok(Self {
+        let app = Self {
+            accounts: tokio::sync::Mutex::default(),
             config,
             storage,
             metadata,
             crypto,
             sessions: SessionStore::new(),
             uploads: Mutex::new(HashMap::new()),
-        })
+        };
+        for account in app.metadata.list_users()? {
+            if account.deletion_pending
+                && let Err(error) = app.finish_deletion(&account)
+            {
+                tracing::error!(user_id = %account.id, %error, "User deletion still pending");
+            }
+        }
+        for (id, _) in app.metadata.pending_blobs()? {
+            if let Err(error) = app.discard_upload(&id) {
+                tracing::warn!(file_id = %id, %error, "Pending blob cleanup failed");
+            }
+        }
+        Ok(app)
+    }
+
+    fn unlink_blob(&self, id: &str) -> Result<(), Box<dyn Error>> {
+        if Path::new(id).file_name() != Some(std::ffi::OsStr::new(id)) {
+            return Err("Invalid stored file identifier".into());
+        }
+        self.storage.delete_tmp_file(id)?;
+        if let Err(error) = self.storage.delete_file(id)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub fn discard_upload(&self, id: &str) -> Result<(), Box<dyn Error>> {
+        if self.metadata.get_file(id)?.is_some() {
+            return Err("Cannot discard a published blob".into());
+        }
+        self.unlink_blob(id)?;
+        self.metadata.forget_blob(id)
+    }
+
+    pub fn finish_deletion(&self, user: &UserAccount) -> Result<(), Box<dyn Error>> {
+        if user.active || !user.deletion_pending {
+            return Err("Account is not pending deletion".into());
+        }
+        let mut blobs: Vec<_> = self
+            .metadata
+            .list_files_for_owner(&user.id)?
+            .into_iter()
+            .map(|file| file.id)
+            .collect();
+        for (id, owner) in self.metadata.pending_blobs()? {
+            if owner == user.id {
+                if self.metadata.get_file(&id)?.is_some() {
+                    return Err("Conflicting blob ownership".into());
+                }
+                blobs.push(id);
+            }
+        }
+        for id in &blobs {
+            self.unlink_blob(id)?;
+        }
+        for path in [&self.config.blobs_dir, &self.config.tmp_dir] {
+            fs::File::open(path)?.sync_all()?;
+        }
+        self.metadata.finish_deletion(&user.id, &blobs)?;
+        self.uploads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|_, state| state.owner_id != user.id);
+        Ok(())
     }
 
     pub fn register_upload(&self, id: &str, owner_id: &str) -> Result<bool, Box<dyn Error>> {
