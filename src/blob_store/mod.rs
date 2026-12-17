@@ -240,11 +240,9 @@ impl Storage {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
 
-            if name.ends_with(".partial") {
-                if fs::remove_file(entry.path()).is_ok() {
-                    removed += 1;
-                    tracing::debug!(filename = %name, "Orphaned temporary file removed");
-                }
+            if name.ends_with(".partial") && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+                tracing::debug!(filename = %name, "Orphaned temporary file removed");
             }
         }
 
@@ -260,19 +258,15 @@ impl Storage {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
 
-            if name.ends_with(".partial") {
-                if let Ok(metadata) = entry.metadata() {
-                    if let Ok(modified) = metadata.modified() {
-                        if let Ok(elapsed) = modified.elapsed() {
-                            if elapsed > max_age {
-                                if fs::remove_file(entry.path()).is_ok() {
-                                    removed += 1;
-                                    tracing::debug!(filename = %name, "Stale temporary file removed");
-                                }
-                            }
-                        }
-                    }
-                }
+            if name.ends_with(".partial")
+                && let Ok(metadata) = entry.metadata()
+                && let Ok(modified) = metadata.modified()
+                && let Ok(elapsed) = modified.elapsed()
+                && elapsed > max_age
+                && fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
+                tracing::debug!(filename = %name, "Stale temporary file removed");
             }
         }
 

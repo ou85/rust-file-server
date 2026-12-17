@@ -130,10 +130,10 @@ impl IntoResponse for ApiError {
         let message = self.to_string();
         let mut response = (status, Json(json!({"error": message}))).into_response();
         response.extensions_mut().insert(ErrorMessage(message));
-        if let Self::InvalidRange(size) = self {
-            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
-                response.headers_mut().insert(header::CONTENT_RANGE, value);
-            }
+        if let Self::InvalidRange(size) = self
+            && let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}"))
+        {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
         }
         response
     }

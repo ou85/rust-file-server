@@ -8,6 +8,7 @@ use crate::{
 };
 
 use std::{
+    cmp::Reverse,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -110,7 +111,7 @@ impl App {
         &self,
         user: &UserAccount,
     ) -> Result<FolderMetadata, Box<dyn std::error::Error>> {
-        Ok(self.metadata.ensure_root_folder(&user.id)?)
+        self.metadata.ensure_root_folder(&user.id)
     }
 
     pub fn user_folder(
@@ -293,7 +294,7 @@ impl App {
     pub fn list_files(&self) -> Result<Vec<FileMetadata>, Box<dyn std::error::Error>> {
         let mut files = self.metadata.list_files()?;
 
-        files.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        files.sort_by_key(|file| Reverse(file.created_at));
 
         Ok(files)
     }
@@ -314,7 +315,7 @@ impl App {
         let mut files = self
             .metadata
             .list_files_for_owner_folder(&user.id, folder_id)?;
-        files.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        files.sort_by_key(|file| Reverse(file.created_at));
         Ok(files)
     }
 
@@ -349,16 +350,16 @@ impl App {
         recursive: bool,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         if !recursive {
-            return Ok(self.metadata.delete_folder(&user.id, id)?);
+            return self.metadata.delete_folder(&user.id, id);
         }
         let Some(files) = self.metadata.delete_folder_recursive(&user.id, id)? else {
             return Ok(false);
         };
         for file in files {
-            if let Err(error) = self.storage.delete_file(&file.id) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(error.into());
-                }
+            if let Err(error) = self.storage.delete_file(&file.id)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
             }
         }
         Ok(true)

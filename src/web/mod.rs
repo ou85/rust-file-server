@@ -20,7 +20,7 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 use bytes::Bytes;
-use std::sync::Arc;
+use std::{cmp::Reverse, sync::Arc};
 
 use axum::body::Body;
 
@@ -374,9 +374,8 @@ async fn storage_stats(
         ));
     }
     let stats = unsafe { stats.assume_init() };
-    let block_size = stats.f_frsize as u64;
-    let total_bytes = (stats.f_blocks as u64).saturating_mul(block_size);
-    let available_bytes = (stats.f_bavail as u64).saturating_mul(block_size);
+    let total_bytes = filesystem_bytes(stats.f_blocks, stats.f_frsize);
+    let available_bytes = filesystem_bytes(stats.f_bavail, stats.f_frsize);
     let used_bytes = directory_size(&app.config.data_dir)
         .map_err(|error| ApiError::internal("Measure data directory", error))?;
     Ok(Json(StorageStats {
@@ -384,6 +383,12 @@ async fn storage_stats(
         total_bytes,
         available_bytes,
     }))
+}
+
+// statvfs field widths and signedness vary by ABI. Convert to u64 with
+// the same integer cast semantics before multiplying.
+fn filesystem_bytes(blocks: impl Into<i128>, fragment_size: impl Into<i128>) -> u64 {
+    (blocks.into() as u64).saturating_mul(fragment_size.into() as u64)
 }
 
 fn directory_size(path: &std::path::Path) -> std::io::Result<u64> {
@@ -536,16 +541,14 @@ async fn list_files(
             let search = query.search.unwrap_or_default().to_lowercase();
             files.retain(|file| file.filename.to_lowercase().contains(&search));
             match query.sort.as_deref().unwrap_or("recent") {
-                "name-asc" => {
-                    files.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()))
-                }
+                "name-asc" => files.sort_by_cached_key(|file| file.filename.to_lowercase()),
                 "name-desc" => {
-                    files.sort_by(|a, b| b.filename.to_lowercase().cmp(&a.filename.to_lowercase()))
+                    files.sort_by_cached_key(|file| Reverse(file.filename.to_lowercase()))
                 }
-                "size-desc" => files.sort_by(|a, b| b.size.cmp(&a.size)),
-                "size-asc" => files.sort_by(|a, b| a.size.cmp(&b.size)),
+                "size-desc" => files.sort_by_key(|file| Reverse(file.size)),
+                "size-asc" => files.sort_by_key(|file| file.size),
                 "oldest" => files.sort_by_key(|file| file.created_at),
-                _ => files.sort_by_key(|file| std::cmp::Reverse(file.created_at)),
+                _ => files.sort_by_key(|file| Reverse(file.created_at)),
             }
             let total = files.len();
             let per_page = match query.per_page.unwrap_or(20) {
@@ -658,11 +661,8 @@ async fn download_file(
         .map_err(|error| ApiError::internal("Open file for download", error))?;
 
     // Get streams from chunks
-    let stream = futures::stream::iter(chunks.map(|chunk| {
-        chunk
-            .map(|bytes| Bytes::from(bytes))
-            .map_err(log_stream_error)
-    }));
+    let stream =
+        futures::stream::iter(chunks.map(|chunk| chunk.map(Bytes::from).map_err(log_stream_error)));
 
     let mime = blob_store::guess_mime(&metadata.filename);
 
@@ -1025,10 +1025,10 @@ impl Drop for UploadCleanup {
                 if let Err(error) = self.app.storage.delete_tmp_file(id) {
                     tracing::warn!(file_id = %id, error = %error, "Could not remove cancelled upload temporary file");
                 }
-                if let Err(error) = self.app.storage.delete_file(id) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(file_id = %id, error = %error, "Could not remove cancelled upload blob");
-                    }
+                if let Err(error) = self.app.storage.delete_file(id)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(file_id = %id, error = %error, "Could not remove cancelled upload blob");
                 }
             }
         }
@@ -1096,8 +1096,7 @@ async fn stream_file(
 
     let range = headers
         .get(header::RANGE)
-        .map(|value| value.to_str().ok())
-        .flatten();
+        .and_then(|value| value.to_str().ok());
     match parse_single_range(range, file_size) {
         Err(()) => return Err(ApiError::InvalidRange(file_size)),
         Ok(Some((start, end))) => {
