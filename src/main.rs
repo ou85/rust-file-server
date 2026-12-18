@@ -8,6 +8,7 @@ mod key_cli;
 mod key_store;
 mod metadata;
 mod tools;
+mod unlock;
 mod web;
 
 use app::App;
@@ -34,6 +35,9 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(command) = args.get(1).filter(|arg| unlock::handles(arg)) {
+        return unlock::run(command, &args[2..]).await;
+    }
     if let Some(command) = args.get(1).filter(|arg| key_cli::handles(arg)) {
         return key_cli::run(command, &args[2..]);
     }

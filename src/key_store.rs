@@ -286,6 +286,15 @@ impl Fixture {
         read_envelope(&private_file(&proc_path(&self.dir).join(KEY_FILE), false)?)
     }
 
+    pub fn unlock_key(&self, password: &[u8]) -> Result<SecretKey> {
+        self.load(password)?.1.into_single_key().map_err(Into::into)
+    }
+
+    pub fn check_key_file(&self) -> Result<()> {
+        self.key_bytes()?;
+        Ok(())
+    }
+
     pub fn verify(&self, password: &[u8]) -> Result<u64> {
         Ok(self.load(password)?.0.generation)
     }

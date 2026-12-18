@@ -106,3 +106,58 @@ pub fn prompt(message: impl AsRef<str>) -> io::Result<String> {
     io::stdin().read_line(&mut value)?;
     Ok(value.trim_end_matches(['\r', '\n']).to_owned())
 }
+
+pub async fn prompt_master_into(buffer: &mut [u8]) -> io::Result<usize> {
+    use std::{
+        fs::OpenOptions,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    };
+    use tokio::io::unix::AsyncFd;
+
+    struct Restore<'a>(&'a AsyncFd<std::fs::File>, libc::termios);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSAFLUSH, &self.1) } != 0 {
+                eprintln!("Terminal restore failed: {}", io::Error::last_os_error());
+            }
+        }
+    }
+
+    let tty = AsyncFd::new(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open("/dev/tty")?,
+    )?;
+    let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(tty.as_raw_fd(), original.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let original = unsafe { original.assume_init() };
+    let mut hidden = original;
+    hidden.c_lflag |= libc::ICANON | libc::ISIG;
+    hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    if unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSAFLUSH, &hidden) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = Restore(&tty, original);
+    tty.get_ref().write_all(b"Master password: ")?;
+    let length = loop {
+        let mut ready = tty.readable().await?;
+        if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(buffer)) {
+            break read?;
+        }
+    };
+    drop(guard);
+    tty.get_ref().write_all(b"\n")?;
+    let line = &buffer[..length];
+    let line = line
+        .strip_suffix(b"\n")
+        .ok_or_else(|| io::Error::other("Incomplete password input"))?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() || line.len() > 1024 || std::str::from_utf8(line).is_err() {
+        return Err(io::Error::other("Expected 1–1024 bytes of UTF-8"));
+    }
+    Ok(line.len())
+}

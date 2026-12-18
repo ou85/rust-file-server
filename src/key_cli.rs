@@ -87,11 +87,12 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
         }
     }
     let data = data.ok_or(HELP)?;
+    rust_file_server::secure_memory::configure(true)?;
     if command == "key-fixture-init" {
         key_store::init_fixture(
             &data,
             new_password()?.as_bytes(),
-            selected.unwrap_or(Profile::STANDARD),
+            selected.unwrap_or(Profile::DEFAULT_ENVELOPE),
         )?;
         println!("Offline key-management fixture created");
         return Ok(());

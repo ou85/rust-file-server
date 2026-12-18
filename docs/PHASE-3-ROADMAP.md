@@ -11,8 +11,8 @@
 | RFS-032 | Network Benchmark | CANCELLED |
 | RFS-033 | Algorithm Selection | DONE |
 | RFS-034 | Cryptographic Architecture Design | DONE |
-| RFS-035 | Master Password and Key Management | IN PROGRESS |
-| RFS-036 | Memory Protection | PLANNED |
+| RFS-035 | Master Password and Key Management | DONE |
+| RFS-036 | Memory Protection | IN PROGRESS |
 | RFS-037 | RFS2 Encrypted File Format | PLANNED |
 | RFS-038 | Data Integrity and Verification | PLANNED |
 | RFS-039 | Clean Server Initialization | PLANNED |
@@ -23,10 +23,11 @@
 
 Начать с [архитектуры и аудита](RFS2-ARCHITECTURE.md),
 [результатов бенчмарков](CRYPTO-BENCHMARK.md) и [модели угроз](RFS2-THREAT-MODEL.md).
-RFS-034 завершён. Владелец отдельно подтвердил начало RFS-035. Этап работает
-с офлайн-фикстурами, а работа на Raspberry Pi ограничена ручным
-диагностическим прогоном владельца. База аудита — `e35cd23`. RFS-036
-требует отдельного разрешения.
+RFS-034 завершён, RFS-035 принят владельцем. Профиль нового конверта —
+Argon2id v1.3, 262144 КиБ, 3 прохода, 4 lanes. RFS-036 утверждён к работе
+на синтетической фикстуре; запуск Locked и управление доступны
+экспериментально. База аудита 0.1.0 — `e35cd23`. Для начала RFS-037
+требуется отдельное разрешение.
 
 Не пересматривать утверждённые XChaCha20-Poly1305, 256/192/128 бит,
 блок 1 МиБ, Argon2id, Redb, случайный RFS_KEY, `data/rfs.key` и отдельные
@@ -67,10 +68,10 @@ User Key. В 0.2.0 AES-GCM отсутствует в графе основног
 
 ## RFS-036 — Memory Protection
 
-- **Цель и модули.** Полный автомат Locked/Unlocked, Unix-сокет,
-  защищённая память и оперативный жизненный цикл секретов в `src/crypto`,
-  `src/tools/password.rs`, `src/app.rs`, signal handling, `src/web` и
-  профиле systemd.
+- **Цель и модули.** Автомат Locked/Unlocked, Unix-сокет и защищённые страницы
+  в `src/unlock.rs`, `src/secure_memory.rs`, `src/tools/password.rs` и
+  RFS2-ядре. Операции с реальными файлами и эксплуатационный unit
+  подключаются на этапах интеграции.
 - **Зависимости.** Использовать `zeroize` из RFS-035, проверить features и
   очистку рабочих контекстов KDF/AEAD. `libc` и Tokio уже есть.
 - **Приёмка и тесты.** У ключей нет клонирования и печати; lock при
@@ -170,8 +171,7 @@ User Key. В 0.2.0 AES-GCM отсутствует в графе основног
    File Key на ревизию, и двухпоколенческий протокол до написания кодеков.
    Если меняется формат, обновить спецификацию и тест-векторы до записи
    пользовательских данных.
-2. Утвердить итоговые параметры Argon2id после замера Pi 4. Утвердить
-   политику длины мастер-пароля (предложение: минимум 16 байтов,
+2. Утвердить для релиза политику длины мастер-пароля (предложение: минимум 16 байтов,
    предпочтительно случайно сгенерированная длинная фраза, максимум
    1024 байта протокола) и регламент хранения копии пароля.
 3. Подтвердить UID и путь сокета, профиль отказа `mlock`/dump-защиты,

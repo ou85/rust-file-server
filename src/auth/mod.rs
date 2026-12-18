@@ -90,6 +90,13 @@ impl SessionStore {
     pub fn get(&self, token: &str) -> Option<Session> {
         self.sessions.lock().ok()?.get(token).cloned()
     }
+    pub fn revoke_all(&self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
     pub fn revoke_user(&self, id: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.retain(|_, session| session.user_id != id);

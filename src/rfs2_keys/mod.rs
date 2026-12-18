@@ -21,15 +21,43 @@ pub fn random(out: &mut [u8]) -> Result<()> {
 }
 
 // No formatting, duplication or serialization of plaintext keys.
-pub struct SecretKey(Zeroizing<[u8; 32]>);
+pub struct SecretKey(KeyBuffer);
+
+enum KeyBuffer {
+    Heap(Box<Zeroizing<[u8; 32]>>),
+    Page(crate::secure_memory::SecretPage),
+}
+
+impl std::ops::Deref for KeyBuffer {
+    type Target = [u8; 32];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Heap(bytes) => bytes,
+            Self::Page(page) => page[..].try_into().expect("32-byte key"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for KeyBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Heap(bytes) => bytes,
+            Self::Page(page) => (&mut page[..]).try_into().expect("32-byte key"),
+        }
+    }
+}
 
 impl SecretKey {
-    fn empty() -> Self {
-        Self(Zeroizing::new([0; 32]))
+    fn empty() -> Result<Self> {
+        Ok(Self(if crate::secure_memory::enabled() {
+            KeyBuffer::Page(crate::secure_memory::SecretPage::new(32)?)
+        } else {
+            KeyBuffer::Heap(Box::new(Zeroizing::new([0; 32])))
+        }))
     }
 
     pub fn generate() -> Result<Self> {
-        let mut key = Self::empty();
+        let mut key = Self::empty()?;
         random(&mut key.0[..])?;
         Ok(key)
     }
@@ -44,7 +72,7 @@ impl SecretKey {
     }
 
     fn derive(&self, salt: &[u8], info: &[u8]) -> Result<Self> {
-        let mut out = Self::empty();
+        let mut out = Self::empty()?;
         Hkdf::<Sha256>::new(Some(salt), &self.0[..])
             .expand(info, &mut out.0[..])
             .map_err(|_| invalid("Invalid HKDF output length"))?;
@@ -69,7 +97,7 @@ impl SecretKey {
     }
 
     fn unseal(&self, nonce: &[u8], aad: &[u8], input: &[u8]) -> Result<Self> {
-        let mut key = Self::empty();
+        let mut key = Self::empty()?;
         key.0.copy_from_slice(&input[..32]);
         self.cipher()
             .decrypt_in_place_detached(
@@ -105,6 +133,8 @@ impl Profile {
         ..Self::STANDARD
     };
 
+    pub const DEFAULT_ENVELOPE: Self = Self::HARDENED;
+
     pub fn new(memory_kib: u32, passes: u32, lanes: u32) -> Result<Self> {
         if !(65536..=262144).contains(&memory_kib)
             || !(2..=6).contains(&passes)
@@ -137,7 +167,7 @@ impl Profile {
             .try_reserve_exact(count)
             .map_err(|_| io::Error::other("Argon2id allocation failed"))?;
         blocks.resize(count, Block::default());
-        let mut key = SecretKey::empty();
+        let mut key = SecretKey::empty()?;
         Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
             .hash_password_into_with_memory(password, salt, &mut key.0[..], &mut blocks[..])
             .map_err(|_| invalid("Argon2id derivation failed"))?;
@@ -184,6 +214,13 @@ impl Keyring {
             .ok_or_else(|| invalid("Generation exhausted"))?;
         self.entries.push((next, SecretKey::generate()?));
         Ok(next)
+    }
+
+    pub fn into_single_key(mut self) -> Result<SecretKey> {
+        if self.entries.len() != 1 {
+            return Err(invalid("Finish pending key rotation before unlocking"));
+        }
+        Ok(self.entries.pop().unwrap().1)
     }
 
     pub fn retain_generation(&mut self, generation: u64) -> Result<()> {
@@ -350,6 +387,16 @@ mod tests {
 
     const PASS: &[u8] = b"synthetic password A";
     const NEW: &[u8] = b"synthetic password B";
+
+    #[test]
+    fn default_envelope_profile_is_hardened_and_old_profiles_remain_valid() {
+        assert_eq!(
+            Profile::DEFAULT_ENVELOPE,
+            Profile::new(262144, 3, 4).unwrap()
+        );
+        assert_eq!(Profile::STANDARD, Profile::new(65536, 3, 4).unwrap());
+        assert_eq!(Profile::STRONG, Profile::new(131072, 3, 4).unwrap());
+    }
 
     #[test]
     fn hkdf_rfc5869_case_one() {

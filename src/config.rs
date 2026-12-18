@@ -156,7 +156,8 @@ pub fn usage() -> String {
          reset-password USERNAME [--data-dir PATH]  reset an account password offline\n\n\
          argon2-bench [--repeats N]  measure synthetic Argon2id profiles\n\
          key-fixture-init | verify-master-password | change-master-password | rotate-rfs-key\n\
-         Run key commands with --help for offline RFS-035 fixture usage.",
+         serve-rfs2-fixture | status | unlock | lock  experimental RFS2 control\n\
+         Run key and control commands with --help for fixture usage.",
         std::env::args().next().unwrap_or_else(|| "rfs".to_string())
     )
 }
