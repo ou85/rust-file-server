@@ -14,8 +14,8 @@
 | RFS-035 | Master Password and Key Management | DONE |
 | RFS-036 | Memory Protection | DONE |
 | RFS-037 | RFS2 Encrypted File Format | DONE |
-| RFS-038 | Data Integrity and Verification | IN PROGRESS |
-| RFS-039 | Clean Server Initialization | PLANNED |
+| RFS-038 | Data Integrity and Verification | DONE |
+| RFS-039 | Clean Server Initialization | IN PROGRESS |
 | RFS-040 | Security Audit and Stress Testing | PLANNED |
 | RFS-041 | Release 0.2.0 | PLANNED |
 
@@ -27,7 +27,7 @@ RFS-034 завершён, RFS-035 принят владельцем. Профи�
 Argon2id v1.3, 262144 КиБ, 3 прохода, 4 lanes. RFS-036 утверждён к работе
 на синтетической фикстуре; запуск Locked и управление доступны
 экспериментально. База аудита 0.1.0 — `e35cd23`. RFS-037 завершён
-в `cb2fa60`; RFS-038 ожидает приёмки владельцем.
+в `cb2fa60`; RFS-038 завершён в `c9cbcdf`.
 
 Не пересматривать утверждённые XChaCha20-Poly1305, 256/192/128 бит,
 блок 1 МиБ, Argon2id, Redb, случайный RFS_KEY, `data/rfs.key` и отдельные
@@ -162,9 +162,19 @@ RSS снимался примерно раз в 2 мс во время выда�
 
 ## RFS-039 — Clean Server Initialization
 
+- **RFS-039.1.** Штатный запуск использует существующий runtime RFS2
+  и принимает уже подготовленное хранилище.
+- **RFS-039.2.** Удалены кодек RFS1, AES-GCM, встроенный ключ, `build.rs`,
+  чтение `.env` во время сборки и команды `keygen`, `hashgen`, `demo`.
+  При запуске `PORT` из окружения ОС имеет приоритет над `.env`.
+  Офлайн-команды учётных записей работают с существующим RFS2 под lock.
+  Подключение GUI остаётся отдельной работой.
+- **RFS-039.3.** `init --data-dir PATH` создаёт production-установку через
+  staging и rename без перезаписи. `init --resume --data-dir PATH`
+  проверяет и публикует готовую staging-установку.
 - **Цель и модули.** Подключить нормальный `init` и запуск Locked к
   полноценному хранилищу. Изменить `src/main.rs`, `src/config.rs`,
-  `src/app.rs`, `src/metadata` и операционную документацию. Отделить
+  `src/key_store.rs`, `src/metadata` и операционную документацию. Отделить
   переключение каталога/сервиса от обычного обновления.
 - **Зависимости.** Новых обязательных нет.
 - **Приёмка и тесты.** Установка в отсутствующий каталог, no-replace,
@@ -224,6 +234,5 @@ RSS снимался примерно раз в 2 мс во время выда�
    RFS1, включая прежний бинарник. Согласовать защиту манифеста и порядок
    проверки восстановления. Внешняя защита от rollback и шифрование
    метаданных Redb в 0.2.0 не заложены.
-5. Подтвердить снятие ownerless `demo`, старого `keygen` и решение по
-   отдельному bcrypt `hashgen`. Утвердить ручной план переключения сервиса
+5. Утвердить ручной план переключения сервиса
    после проверки нового хранилища, отдельно от обычного deployment.

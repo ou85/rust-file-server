@@ -76,38 +76,11 @@ fn hidden(message: &str, limit: Option<usize>) -> io::Result<Zeroizing<String>> 
     ))
 }
 
-pub fn prompt(message: impl AsRef<str>) -> io::Result<String> {
-    let mut output = io::stdout().lock();
-    write!(output, "{}", message.as_ref())?;
-    output.flush()?;
-    if !io::stdin().is_terminal() {
-        let mut value = String::new();
-        io::stdin().read_line(&mut value)?;
-        return Ok(value.trim_end_matches(['\r', '\n']).to_owned());
-    }
-    #[cfg(unix)]
-    {
-        let fd = libc::STDIN_FILENO;
-        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
-        if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } == 0 {
-            let original = unsafe { original.assume_init() };
-            let mut hidden = original;
-            hidden.c_lflag &= !libc::ECHO;
-            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } == 0 {
-                let mut value = String::new();
-                let result = io::stdin().read_line(&mut value);
-                let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
-                writeln!(output)?;
-                return result.map(|_| value.trim_end_matches(['\r', '\n']).to_owned());
-            }
-        }
-    }
-    let mut value = String::new();
-    io::stdin().read_line(&mut value)?;
-    Ok(value.trim_end_matches(['\r', '\n']).to_owned())
+pub async fn prompt_master_into(buffer: &mut [u8]) -> io::Result<usize> {
+    prompt_into(buffer, "Master password: ", true).await
 }
 
-pub async fn prompt_master_into(buffer: &mut [u8]) -> io::Result<usize> {
+pub async fn prompt_into(buffer: &mut [u8], message: &str, secret: bool) -> io::Result<usize> {
     use std::{
         fs::OpenOptions,
         os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
@@ -137,12 +110,14 @@ pub async fn prompt_master_into(buffer: &mut [u8]) -> io::Result<usize> {
     let original = unsafe { original.assume_init() };
     let mut hidden = original;
     hidden.c_lflag |= libc::ICANON | libc::ISIG;
-    hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    if secret {
+        hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    }
     if unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSAFLUSH, &hidden) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let guard = Restore(&tty, original);
-    tty.get_ref().write_all(b"Master password: ")?;
+    tty.get_ref().write_all(message.as_bytes())?;
     let length = loop {
         let mut ready = tty.readable().await?;
         if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(buffer)) {
@@ -150,14 +125,16 @@ pub async fn prompt_master_into(buffer: &mut [u8]) -> io::Result<usize> {
         }
     };
     drop(guard);
-    tty.get_ref().write_all(b"\n")?;
+    if secret {
+        tty.get_ref().write_all(b"\n")?;
+    }
     let line = &buffer[..length];
     let line = line
         .strip_suffix(b"\n")
         .ok_or_else(|| io::Error::other("Incomplete password input"))?;
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.is_empty() || line.len() > 1024 || std::str::from_utf8(line).is_err() {
-        return Err(io::Error::other("Expected 1–1024 bytes of UTF-8"));
+        return Err(io::Error::other("Expected 1–1024 bytes of UTF-8 input"));
     }
     Ok(line.len())
 }

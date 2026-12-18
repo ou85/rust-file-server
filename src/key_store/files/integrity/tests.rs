@@ -198,7 +198,7 @@ fn recovery_retains_unknown_corrupt_and_conflicting_objects() {
     drop(files);
     drop(fixture);
 
-    let (files, fixture) = Files::start(Fixture::open(&dir.data()).unwrap()).unwrap();
+    let (files, fixture) = Files::start(Fixture::open(&dir.data()).unwrap(), true).unwrap();
     assert!(!partial.join(abandoned_name).exists());
     for name in [&good, &retired, &corrupt, &orphan, &size_name] {
         assert!(blobs.join(name).exists(), "{name}");
@@ -338,7 +338,8 @@ fn killed_recovery_releases_exclusive_lock_and_retries() {
         .status()
         .unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL));
-    let (files, fixture) = Files::start(Fixture::open(&dir.data()).unwrap()).unwrap();
+    let (files, fixture) =
+        Files::start(Fixture::open_runtime(&dir.data()).unwrap(), false).unwrap();
     assert!(!dir.data().join(PARTIAL_DIR).join(abandoned).exists());
     assert!(!dir.data().join(BLOBS_DIR).join(previous).exists());
     assert!(dir.data().join(BLOBS_DIR).join(current).exists());

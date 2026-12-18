@@ -1,21 +1,17 @@
-mod app;
 mod auth;
-mod blob_store;
 mod config;
-mod crypto;
+#[allow(
+    dead_code,
+    reason = "Shared account and GUI request models for RFS2 integration"
+)]
 mod domain;
+mod init_cli;
 mod key_cli;
 mod key_store;
 mod metadata;
 mod tools;
 mod unlock;
 mod web;
-
-use app::App;
-use std::sync::Arc;
-use tools::hashgen;
-use tools::keygen;
-use web::create_router;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -90,12 +86,6 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = args.get(1).filter(|arg| key_cli::handles(arg)) {
         return key_cli::run(command, &args[2..]);
     }
-    if !matches!(
-        args.get(1).map(String::as_str),
-        Some("list-users" | "reset-password")
-    ) {
-        dotenvy::dotenv().ok();
-    }
 
     if matches!(args.get(1).map(String::as_str), Some("--help") | Some("-h")) {
         println!("{}", config::usage());
@@ -103,15 +93,10 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args.get(1).map(|s| s.as_str()) {
-        Some("keygen") => {
-            keygen::run(32);
-        }
-        Some("hashgen") => {
-            hashgen::run(None)?;
-        }
         Some("list-users") => {
-            let path = config::recovery_data_dir(&args[2..])?.join("metadata.redb");
-            let store = metadata::MetadataStore::open_existing(&path)?;
+            let fixture =
+                key_store::Fixture::open_runtime(&config::recovery_data_dir(&args[2..])?)?;
+            let store = fixture.accounts();
             for user in store.list_users()? {
                 let role = match user.role {
                     domain::UserRole::Admin => "admin",
@@ -131,8 +116,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let username = args
                 .get(2)
                 .ok_or("Usage: reset-password USERNAME [--data-dir PATH]")?;
-            let path = config::recovery_data_dir(&args[3..])?.join("metadata.redb");
-            let store = metadata::MetadataStore::open_existing(&path)?;
+            let fixture =
+                key_store::Fixture::open_runtime(&config::recovery_data_dir(&args[3..])?)?;
+            let store = fixture.accounts();
             let mut user = store
                 .get_user_by_username(username)?
                 .ok_or("User not found")?;
@@ -144,41 +130,9 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             reset_account_password(&store, &mut user, &password, &confirmation)?;
             println!("Password reset successfully");
         }
-        Some("init") => {
-            let config = config::Config::from_args(&args[2..])?;
-            print!("Administrator username [admin]: ");
-            use std::io::{self, Write};
-            io::stdout().flush()?;
-            let mut username = String::new();
-            io::stdin().read_line(&mut username)?;
-            let username = match username.trim() {
-                "" => "admin",
-                username => username,
-            };
-            let password = tools::password::prompt(format!(
-                "Administrator password (minimum {} characters): ",
-                auth::MIN_PASSWORD_LEN
-            ))?;
-            let confirmation = tools::password::prompt("Repeat administrator password: ")?;
-            if password != confirmation {
-                return Err("Passwords do not match".into());
-            }
-            App::initialize(&config, username, &password)?;
-            println!("Initialization complete. Start the server with `rfs`.");
-        }
-        Some("demo") => {
-            let config = config::Config::from_args(&args[2..])?;
-            let app = App::new(config)?;
-            app.demo("README.md")?;
-        }
+        Some("init") => init_cli::run(&args[2..]).await?,
         _ => {
-            let config = config::Config::from_args(&args[1..])?;
-            let state = Arc::new(App::new(config)?);
-            let router = create_router(state.clone());
-            let addr = state.config.bind_address.clone();
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-            app::App::print_banner(&addr, &state.config.metadata_path)?;
-            axum::serve(listener, router).await?;
+            unlock::serve_production(&args[1..]).await?;
         }
     }
 
@@ -186,7 +140,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn reset_account_password(
-    store: &metadata::MetadataStore,
+    store: &metadata::MetadataStore<'_>,
     user: &mut domain::UserAccount,
     password: &str,
     confirmation: &str,
@@ -205,88 +159,100 @@ fn reset_account_password(
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
-    use aes_gcm::{Nonce, aead::Aead};
-    use domain::{UserAccount, UserRole};
 
-    #[test]
-    fn offline_reset_preserves_accounts_and_encrypted_files() {
-        let dir = std::env::temp_dir().join(format!("rfs-recovery-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("metadata.redb");
-        assert!(metadata::MetadataStore::open_existing(&path).is_err());
-        assert!(!path.exists());
-        let config = config::Config {
-            data_dir: dir.clone(),
-            blobs_dir: dir.join("blobs"),
-            tmp_dir: dir.join("tmp"),
-            metadata_path: path.clone(),
-            encryption_key: String::new(),
-            bind_address: String::new(),
-        };
-        let store = metadata::MetadataStore::new(&config).unwrap();
-        assert!(
-            metadata::MetadataStore::open_existing(&path)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("busy")
-        );
-        let crypto = crypto::Crypto::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
-        let mut user = UserAccount {
-            id: "admin-id".into(),
-            username: "admin".into(),
-            role: UserRole::Admin,
-            password_hash: auth::hash_password("old-password").unwrap(),
-            auth_version: 1,
-            active: false,
-            deletion_pending: false,
-            password_change_required: true,
-            encrypted_data_key: crypto.create_wrapped_user_key().unwrap(),
-        };
-        let mut other = user.clone();
-        other.id = "other-id".into();
-        other.username = "other".into();
-        store.create_user(&user).unwrap();
-        store.create_user(&other).unwrap();
-        let encrypted = crypto
-            .for_wrapped_user_key(&user.encrypted_data_key)
-            .unwrap()
-            .encrypt_chunked("file", b"content")
+    #[tokio::test]
+    async fn normal_startup_preserves_legacy_and_missing_storage() {
+        let root = std::env::temp_dir().join(format!("rfs039-legacy-{}", uuid::Uuid::new_v4()));
+        let args = vec![
+            "rust-file-server".to_owned(),
+            "--local".to_owned(),
+            "--data-dir".to_owned(),
+            root.to_string_lossy().into_owned(),
+        ];
+        assert!(key_store::Fixture::open_runtime(&root).is_err());
+        assert!(!root.exists());
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
             .unwrap();
-        let original_key = user.encrypted_data_key.clone();
-        drop(store);
-        let store = metadata::MetadataStore::open_existing(&path).unwrap();
-        assert_eq!(store.list_users().unwrap().len(), 2);
-        assert!(store.get_user_by_username("missing").unwrap().is_none());
+        std::fs::create_dir(root.join("blobs")).unwrap();
+        let db = root.join("metadata.redb");
+        drop(redb::Database::create(&db).unwrap());
+        let before = std::fs::read(&db).unwrap();
+        let error = run(args).await.unwrap_err();
+        assert!(error.to_string().contains("Legacy RFS1"), "{error}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn offline_reset_preserves_rfs2_envelopes_and_ciphertext() {
+        use key_store::files::Files;
+        use rust_file_server::rfs2_keys::Profile;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("rfs2-reset-{}", uuid::Uuid::new_v4()));
+        let master = b"synthetic account recovery master password";
+        let hash = auth::hash_password("old-password").unwrap();
+        key_store::init_fixture(&dir, master, Profile::STANDARD, Some(&hash)).unwrap();
+        let (files, fixture) = Files::start(key_store::Fixture::open(&dir).unwrap(), true).unwrap();
+        let files = Arc::new(files);
+        let account = fixture
+            .accounts()
+            .get_user_by_username("synthetic-active")
+            .unwrap()
+            .unwrap();
+        let other = fixture
+            .accounts()
+            .get_user_by_username("synthetic-inactive")
+            .unwrap()
+            .unwrap();
+        let id = uuid::Uuid::new_v4();
+        let key = fixture.unlock_key(master).unwrap();
+        let mut upload = files.begin_upload(&key, &account.id, id).unwrap();
+        upload.push(b"RFS2 account recovery fixture").unwrap();
+        upload.finish(|| false).unwrap();
+        let (blob, before) = {
+            let blob = std::fs::read_dir(dir.join("rfs2-blobs"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let before = std::fs::read(&blob).unwrap();
+            (blob, before)
+        };
+        assert!(key_store::Fixture::open_runtime(&dir).is_err());
+        drop(files);
+        drop(fixture);
+        let fixture = key_store::Fixture::open_runtime(&dir).unwrap();
+        let store = fixture.accounts();
+        let mut user = store
+            .get_user_by_username(&account.username)
+            .unwrap()
+            .unwrap();
         assert!(reset_account_password(&store, &mut user, "new-password", "different").is_err());
         assert!(reset_account_password(&store, &mut user, "short", "short").is_err());
         reset_account_password(&store, &mut user, "new-password", "new-password").unwrap();
-        let saved = store.get_user_by_username("admin").unwrap().unwrap();
-        assert_eq!(saved.id, "admin-id");
-        assert_eq!(saved.role, UserRole::Admin);
-        assert!(!saved.active && !saved.password_change_required);
-        assert_eq!(saved.auth_version, 2);
-        assert_eq!(saved.encrypted_data_key, original_key);
-        assert!(!auth::verify_password("old-password", &saved));
+        let saved = store.get_user(&account.id).unwrap().unwrap();
+        assert_eq!(saved.encrypted_data_key, account.encrypted_data_key);
+        assert_eq!(saved.auth_version, account.auth_version + 1);
         assert!(auth::verify_password("new-password", &saved));
+        assert!(!auth::verify_password("old-password", &saved));
+        let mut pending = store.get_user(&other.id).unwrap().unwrap();
+        assert!(
+            reset_account_password(&store, &mut pending, "new-password", "new-password").is_err()
+        );
         assert_eq!(
-            serde_json::to_value(store.get_user("other-id").unwrap().unwrap()).unwrap(),
+            serde_json::to_value(pending).unwrap(),
             serde_json::to_value(other).unwrap()
         );
-        let user_crypto = crypto
-            .for_wrapped_user_key(&saved.encrypted_data_key)
-            .unwrap();
-        let (offset, _, cipher) = user_crypto.parse_cipher("file", &encrypted).unwrap();
-        let nonce = Nonce::try_from(&encrypted[offset..offset + 12]).unwrap();
-        assert_eq!(
-            cipher.decrypt(&nonce, &encrypted[offset + 12..]).unwrap(),
-            b"content"
-        );
-        user.deletion_pending = true;
-        store.update_account(&mut user).unwrap();
-        let mut user = store.get_user_by_username("admin").unwrap().unwrap();
-        assert!(reset_account_password(&store, &mut user, "new-password", "new-password").is_err());
-        drop(store);
+        assert_eq!(std::fs::read(&blob).unwrap(), before);
+        let (files, _fixture) = Files::start(fixture, false).unwrap();
+        let (mut reader, _) = files.open_file(&key, &saved.id, id).unwrap().unwrap();
+        let mut buffer = zeroize::Zeroizing::new(Vec::new());
+        reader.read_block(0, &mut buffer).unwrap();
+        assert_eq!(&buffer[..], b"RFS2 account recovery fixture");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -137,7 +137,6 @@ fn rotate_fixture_recovers_from_transaction_and_backup_boundaries() {
     let original = {
         let store = Fixture::open(&data).unwrap();
         assert!(Fixture::open(&data).is_err());
-        assert!(reject_fixture(&store.db).is_err());
         let (state, ring) = store.load(PASSWORD).unwrap();
         decoded_users(&store, state, &ring)
     };
@@ -213,4 +212,38 @@ fn mismatch_is_detected_before_writing() {
     assert!(store.rotate(PASSWORD, &backups, true).is_err());
     assert_eq!(store.key_bytes().unwrap(), bytes);
     assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+}
+
+impl Fixture {
+    pub(crate) fn add_login_test_account(
+        &self,
+        master: &[u8],
+        username: &str,
+        hash: &str,
+        role: crate::domain::UserRole,
+        active: bool,
+    ) -> crate::domain::UserAccount {
+        let (state, ring) = self.load(master).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let envelope = wrap_user(
+            &ring,
+            state.generation,
+            id.as_bytes(),
+            &SecretKey::generate().unwrap(),
+        )
+        .unwrap();
+        let user = crate::domain::UserAccount {
+            id: id.to_string(),
+            username: username.into(),
+            role,
+            password_hash: hash.into(),
+            auth_version: 1,
+            active,
+            deletion_pending: false,
+            password_change_required: false,
+            encrypted_data_key: STANDARD.encode(envelope),
+        };
+        self.accounts().create_user(&user).unwrap();
+        user
+    }
 }

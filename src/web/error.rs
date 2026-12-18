@@ -44,7 +44,7 @@ pub async fn browser_error_pages(request: Request, next: Next) -> Response {
             .unwrap_or_else(|| status.canonical_reason().unwrap_or("Request failed"));
         let page = include_str!("../../assets/error.html")
             .replace("{{STATUS}}", &status.as_u16().to_string())
-            .replace("{{MESSAGE}}", &super::escape_html(message));
+            .replace("{{MESSAGE}}", &super::gui::escape_html(message));
         let page_response = Html(page).into_response();
         response.headers_mut().remove(header::CONTENT_LENGTH);
         response.headers_mut().remove(header::CONTENT_DISPOSITION);

@@ -398,11 +398,11 @@ impl Files {
         checkpoint("post-commit")?;
         Ok(())
     }
-    pub fn start(fixture: Fixture) -> Result<(Self, Arc<Fixture>)> {
+    pub fn start(fixture: Fixture, experimental: bool) -> Result<(Self, Arc<Fixture>)> {
         // The caller transfers the sole Fixture, and HTTP admission has yet to
         // start. flock and Redb exclude every other process.
         let fixture = Arc::new(fixture);
-        let mut files = Self::open(fixture.clone())?;
+        let mut files = Self::open_store(fixture.clone(), experimental)?;
         eprintln!(
             "{}",
             files
@@ -535,7 +535,7 @@ impl Files {
 pub struct OfflineStore {
     db: redb::ReadOnlyDatabase,
     dir: File,
-    _lock: File,
+    _lock: InstallationLock,
 }
 
 impl OfflineStore {
@@ -549,7 +549,7 @@ impl OfflineStore {
                 }
                 error => Box::<dyn Error>::from(error),
             })?;
-        State::load(&db)?;
+        lock.check(State::load(&db)?)?;
         Ok(Self {
             db,
             dir,

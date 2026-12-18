@@ -21,6 +21,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("rfs2_key_state");
 const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
+const PRODUCTION_MARKER: &str = "rfs2-production-v1";
 const MARKER: &str = "key-management-fixture-v1";
 const KEY_FILE: &str = "rfs.key";
 const DB_FILE: &str = "metadata.redb";
@@ -49,6 +50,7 @@ type Fault = dyn Fn(&'static str, Boundary) -> io::Result<()>;
 struct State {
     installation: [u8; 16],
     generation: u64,
+    production: bool,
 }
 
 impl State {
@@ -56,15 +58,19 @@ impl State {
         let tx = db.begin_read()?;
         let table = match tx.open_table(STATE) {
             Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Err("Not an RFS-035 test fixture".into());
+                return Err("Not an RFS2 installation".into());
             }
             result => result?,
         };
-        let row = table.get(MARKER)?.ok_or("RFS-035 fixture marker missing")?;
+        let (row, production) = match (table.get(MARKER)?, table.get(PRODUCTION_MARKER)?) {
+            (Some(row), None) => (row, false),
+            (None, Some(row)) => (row, true),
+            _ => return Err("Missing or conflicting RFS2 installation marker".into()),
+        };
         let bytes: &[u8; 24] = row
             .value()
             .try_into()
-            .map_err(|_| "Invalid fixture marker")?;
+            .map_err(|_| "Invalid RFS2 installation marker")?;
         let generation = u64::from_le_bytes(bytes[16..].try_into()?);
         if generation == 0 {
             return Err("Invalid active key generation".into());
@@ -72,6 +78,7 @@ impl State {
         Ok(Self {
             installation: bytes[..16].try_into()?,
             generation,
+            production,
         })
     }
 
@@ -79,17 +86,13 @@ impl State {
         let mut bytes = [0; 24];
         bytes[..16].copy_from_slice(&self.installation);
         bytes[16..].copy_from_slice(&self.generation.to_le_bytes());
-        tx.open_table(STATE)?.insert(MARKER, bytes.as_slice())?;
+        let marker = if self.production {
+            PRODUCTION_MARKER
+        } else {
+            MARKER
+        };
+        tx.open_table(STATE)?.insert(marker, bytes.as_slice())?;
         Ok(())
-    }
-}
-
-pub fn reject_fixture(db: &Database) -> Result<()> {
-    let tx = db.begin_read()?;
-    match tx.open_table(STATE) {
-        Ok(_) => Err("RFS-035 fixtures are offline only".into()),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(()),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -237,7 +240,7 @@ fn user_record(id: &str, json: &str) -> Result<([u8; 16], Value, Vec<u8>)> {
     Ok((*uuid.as_bytes(), record, envelope))
 }
 
-fn verify_users(db: &Database, state: State, ring: &Keyring) -> Result<()> {
+fn verify_users(db: &impl ReadableDatabase, state: State, ring: &Keyring) -> Result<()> {
     if state.installation != ring.installation {
         return Err("Installation ID mismatch".into());
     }
@@ -255,31 +258,110 @@ pub struct Fixture {
     db: Database,
     database_file: File,
     dir: File,
-    _lock: File,
+    _lock: InstallationLock,
 }
 
-fn lock_fixture(path: &Path) -> Result<(File, File)> {
-    let dir = private_directory(path)?;
-    let lock = private_file(&proc_path(&dir).join(".key-management.lock"), true)?;
-    // flock locks this open file description for the lifetime of the fixture.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error().into());
+struct InstallationLock {
+    _internal: File,
+    external: Option<(File, [u8; 16])>,
+}
+
+impl InstallationLock {
+    fn check(&self, state: State) -> Result<()> {
+        if self.external.as_ref().map(|(_, identity)| *identity)
+            != state.production.then_some(state.installation)
+        {
+            return Err("RFS2 installation registration does not match Redb".into());
+        }
+        Ok(())
     }
-    Ok((dir, lock))
+}
+
+fn flock(file: &File) -> io::Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn lock_fixture(path: &Path) -> Result<(File, InstallationLock)> {
+    lock_directory(path, private_directory(path)?)
+}
+
+fn lock_directory(path: &Path, dir: File) -> Result<(File, InstallationLock)> {
+    let root = proc_path(&dir);
+    let external = initialization::lock_registered(path, &dir)?;
+    let internal = private_file(&root.join(".key-management.lock"), true)?;
+    flock(&internal)?;
+    Ok((
+        dir,
+        InstallationLock {
+            _internal: internal,
+            external,
+        },
+    ))
 }
 
 impl Fixture {
-    pub fn open(path: &Path) -> Result<Self> {
-        let (dir, lock) = lock_fixture(path)?;
-        let database_file = private_file(&proc_path(&dir).join(DB_FILE), true)?;
-        let db = Database::open(proc_path(&database_file))?;
-        State::load(&db)?;
+    pub fn open_runtime(path: &Path) -> Result<Self> {
+        let dir = private_directory(path)?;
+        let root = proc_path(&dir);
+        for name in ["blobs", "tmp"] {
+            match root.join(name).symlink_metadata() {
+                Ok(_) => return Err("Legacy RFS1 storage is incompatible with RFS2 startup".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let (dir, lock) = lock_directory(path, dir)?;
+        let root = proc_path(&dir);
+        // Require the existing RFS2 layout before Redb can repair its database.
+        private_directory(&root.join(files::BLOBS_DIR))?;
+        private_directory(&root.join(files::PARTIAL_DIR))?;
+        let key = private_file(&root.join(KEY_FILE), false)?;
+        let (_, installation, generations) = Keyring::inspect(&read_envelope(&key)?)?;
+        let database_file = private_file(&root.join(DB_FILE), true)?;
+        let db_path = proc_path(&database_file);
+        // Check clean databases before a writable Redb open. A dirty RFS2
+        // database can require Redb recovery under the installation lock.
+        match redb::ReadOnlyDatabase::open(&db_path) {
+            Ok(db) => {
+                let state = State::load(&db)?;
+                lock.check(state)?;
+                if state.installation != installation || !generations.contains(&state.generation) {
+                    return Err(
+                        "rfs.key does not match the active installation and generation".into(),
+                    );
+                }
+            }
+            Err(redb::DatabaseError::RepairAborted) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let db = Database::open(&db_path)?;
+        lock.check(State::load(&db)?)?;
         Ok(Self {
             db,
             database_file,
             dir,
             _lock: lock,
         })
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let (dir, lock) = lock_fixture(path)?;
+        let database_file = private_file(&proc_path(&dir).join(DB_FILE), true)?;
+        let db = Database::open(proc_path(&database_file))?;
+        lock.check(State::load(&db)?)?;
+        Ok(Self {
+            db,
+            database_file,
+            dir,
+            _lock: lock,
+        })
+    }
+
+    pub fn accounts(&self) -> crate::metadata::MetadataStore<'_> {
+        crate::metadata::MetadataStore::new(&self.db)
     }
 
     fn load(&self, password: &[u8]) -> Result<(State, Keyring)> {
@@ -511,6 +593,7 @@ pub fn init_fixture(
     State {
         installation: ring.installation,
         generation: 1,
+        production: false,
     }
     .save(&tx)?;
     {
@@ -543,3 +626,4 @@ pub fn init_fixture(
 mod tests;
 
 pub mod files;
+pub mod initialization;

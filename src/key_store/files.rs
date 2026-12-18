@@ -5,12 +5,12 @@ use rust_file_server::rfs2_keys::{open_user, random};
 use std::sync::Arc;
 use uuid::Uuid;
 
-const BLOBS_DIR: &str = "rfs2-blobs";
-const PARTIAL_DIR: &str = "rfs2-partial";
+pub(super) const BLOBS_DIR: &str = "rfs2-blobs";
+pub(super) const PARTIAL_DIR: &str = "rfs2-partial";
 
-const FILES: TableDefinition<&str, &str> = TableDefinition::new("rfs2_files");
-const PENDING: TableDefinition<&str, &str> = TableDefinition::new("rfs2_uploads");
-const RETIRED: TableDefinition<&str, &str> = TableDefinition::new("rfs2_retired");
+pub(super) const FILES: TableDefinition<&str, &str> = TableDefinition::new("rfs2_files");
+pub(super) const PENDING: TableDefinition<&str, &str> = TableDefinition::new("rfs2_uploads");
+pub(super) const RETIRED: TableDefinition<&str, &str> = TableDefinition::new("rfs2_retired");
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
@@ -23,6 +23,7 @@ pub struct Files {
     fixture: Arc<Fixture>,
     blobs: File,
     partial: File,
+    production: bool,
 }
 
 pub struct Upload {
@@ -36,10 +37,17 @@ pub struct Upload {
 }
 
 impl Files {
-    fn open(fixture: Arc<Fixture>) -> Result<Self> {
+    fn open_store(fixture: Arc<Fixture>, experimental: bool) -> Result<Self> {
+        let production = State::load(&fixture.db)?.production;
+        if experimental && production {
+            return Err("Experimental server requires a test fixture".into());
+        }
         let root = proc_path(&fixture.dir);
         let directory = |name| -> Result<File> {
             let path = root.join(name);
+            if !experimental {
+                return private_directory(&path);
+            }
             match new_directory(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -52,20 +60,33 @@ impl Files {
         if blobs.metadata()?.dev() != partial.metadata()?.dev() {
             return Err("RFS2 directories must reside on the same filesystem".into());
         }
-        // An earlier start can stop after mkdir and before syncing the parent.
-        // Ensure both directory entries are durable before admitting writers.
-        fixture.dir.sync_all()?;
-        let mut tx = fixture.db.begin_write()?;
-        tx.set_durability(Durability::Immediate)?;
-        tx.open_table(FILES)?;
-        tx.open_table(PENDING)?;
-        tx.open_table(RETIRED)?;
-        tx.commit()?;
+        if experimental {
+            // An earlier start can stop after mkdir and before syncing the parent.
+            // Ensure both directory entries are durable before admitting writers.
+            fixture.dir.sync_all()?;
+            let mut tx = fixture.db.begin_write()?;
+            tx.set_durability(Durability::Immediate)?;
+            tx.open_table(FILES)?;
+            tx.open_table(PENDING)?;
+            tx.open_table(RETIRED)?;
+            tx.commit()?;
+        } else {
+            let tx = fixture.db.begin_read()?;
+            tx.open_table(FILES)?;
+            tx.open_table(PENDING)?;
+            tx.open_table(RETIRED)?;
+        }
         Ok(Self {
+            production,
             fixture,
             blobs,
             partial,
         })
+    }
+
+    #[cfg(test)]
+    fn open(fixture: Arc<Fixture>) -> Result<Self> {
+        Self::open_store(fixture, true)
     }
 
     fn users(&self) -> Result<redb::ReadTransaction> {
@@ -81,7 +102,7 @@ impl Files {
                 && user.active
                 && !user.deletion_pending
                 && !user.password_change_required
-                && user.role == crate::domain::UserRole::User
+                && (self.production || user.role == crate::domain::UserRole::User)
             {
                 return Ok(crate::auth::verify_password(password, &user).then_some(user));
             }

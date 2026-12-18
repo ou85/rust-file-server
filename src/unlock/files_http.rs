@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    domain::LoginRequest,
     key_store::files::Files,
     web::{inline_safe, parse_single_range, secure_file_headers},
 };
@@ -22,6 +23,8 @@ struct Service {
     gate: Arc<Gate>,
     files: Arc<Files>,
     permits: Arc<Semaphore>,
+    cookie_name: &'static str,
+    cookie_path: &'static str,
 }
 
 struct Job {
@@ -55,12 +58,16 @@ impl Service {
             .filter(|_| state.phase == Phase::Unlocked)
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let owner = match jar {
-            Some(jar) => Some(
-                jar.get("rfs2_session")
+            Some(jar) => {
+                let session = jar
+                    .get(self.cookie_name)
                     .and_then(|cookie| self.gate.sessions.get(cookie.value()))
-                    .ok_or(StatusCode::UNAUTHORIZED)?
-                    .user_id,
-            ),
+                    .ok_or(StatusCode::UNAUTHORIZED)?;
+                if session.role != crate::domain::UserRole::User {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                Some(session.user_id)
+            }
             None => None,
         };
         let permit = self
@@ -80,35 +87,42 @@ impl Service {
     }
 }
 
-pub(super) fn routes(gate: Arc<Gate>, files: Arc<Files>) -> Router {
+#[cfg(test)]
+fn routes(gate: Arc<Gate>, files: Arc<Files>) -> Router {
+    file_routes(gate, files, true)
+}
+
+pub(super) fn file_routes(gate: Arc<Gate>, files: Arc<Files>, experimental: bool) -> Router {
+    let (login_path, file_path) = if experimental {
+        ("/experimental/login", "/experimental/files/{id}")
+    } else {
+        ("/login", "/files/{id}")
+    };
     Router::new()
-        .route("/experimental/login", post(login))
-        .route(
-            "/experimental/files/{id}",
-            get(download).merge(put(upload)).delete(delete),
-        )
+        .route(login_path, post(login))
+        .route(file_path, get(download).merge(put(upload)).delete(delete))
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Service {
             gate,
             files,
+            cookie_name: if experimental {
+                "rfs2_session"
+            } else {
+                "rfs_session"
+            },
+            cookie_path: if experimental { "/experimental" } else { "/" },
             permits: Arc::new(Semaphore::new(16)),
         })
-}
-
-#[derive(serde::Deserialize)]
-struct Credentials {
-    username: String,
-    password: String,
 }
 
 async fn login(State(service): State<Service>, request: Request) -> HttpResult<Response> {
     let (job, _, _) = service.admit(None)?;
     use axum::extract::FromRequest;
     let mut cancel = job.cancelled.clone();
-    let Json(Credentials { username, password }) = tokio::select! {
+    let Json(LoginRequest { username, password }) = tokio::select! {
         biased;
         _ = cancel.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
-        result = Json::<Credentials>::from_request(request, &()) => result.map_err(|_| StatusCode::BAD_REQUEST)?,
+        result = Json::<LoginRequest>::from_request(request, &()) => result.map_err(|_| StatusCode::BAD_REQUEST)?,
     };
     let password = Zeroizing::new(password);
     let files = service.files.clone();
@@ -126,7 +140,8 @@ async fn login(State(service): State<Service>, request: Request) -> HttpResult<R
     }
     let token = service.gate.sessions.create(&user).map_err(internal)?;
     let cookie = HeaderValue::from_str(&format!(
-        "rfs2_session={token}; Path=/experimental; HttpOnly; SameSite=Strict"
+        "{}={token}; Path={}; HttpOnly; SameSite=Strict",
+        service.cookie_name, service.cookie_path
     ))
     .map_err(internal)?;
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
@@ -254,7 +269,7 @@ async fn download(
     .0?
     .ok_or(StatusCode::NOT_FOUND)?;
     let filename = name.name.as_deref().unwrap_or("file");
-    let mime = crate::blob_store::guess_mime(filename);
+    let mime = crate::web::guess_mime(filename);
     let mut response_headers =
         secure_file_headers(&mime, filename, inline_safe(&mime, filename)).map_err(internal)?;
     response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));

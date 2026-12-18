@@ -153,9 +153,14 @@ async fn protected(State(gate): State<Arc<Gate>>, request: Request, next: Next) 
     }
 }
 
+#[cfg(test)]
 fn router(gate: Arc<Gate>) -> Router {
+    runtime_router(gate.clone(), true)
+}
+
+fn runtime_router(gate: Arc<Gate>, experimental: bool) -> Router {
     let readiness = gate.clone();
-    Router::new()
+    let common = Router::new()
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/ready",
@@ -166,16 +171,19 @@ fn router(gate: Arc<Gate>) -> Router {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
             }),
-        )
-        .merge(
-            Router::new()
-                .route(
-                    "/experimental/probe",
-                    get(|| async { StatusCode::NO_CONTENT }),
-                )
-                .fallback(|| async { StatusCode::NOT_FOUND })
-                .layer(middleware::from_fn_with_state(gate, protected)),
-        )
+        );
+    if !experimental {
+        return common;
+    }
+    common.merge(
+        Router::new()
+            .route(
+                "/experimental/probe",
+                get(|| async { StatusCode::NO_CONTENT }),
+            )
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(middleware::from_fn_with_state(gate, protected)),
+    )
 }
 
 fn uid() -> u32 {
@@ -465,7 +473,8 @@ async fn control(
 async fn serve(
     data: PathBuf,
     socket: PathBuf,
-    port: u16,
+    address: &str,
+    experimental: bool,
     strict: bool,
     scrub_rate: u64,
 ) -> Result<()> {
@@ -474,17 +483,26 @@ async fn serve(
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let initialized = tokio::task::spawn_blocking(move || {
         (|| -> Result<_> {
-            let fixture = Fixture::open(&data)?;
+            let fixture = if experimental {
+                Fixture::open(&data)?
+            } else {
+                Fixture::open_runtime(&data)?
+            };
             fixture.check_key_file()?;
-            Files::start(fixture)
+            Files::start(fixture, experimental)
         })()
         .map_err(|error| error.to_string())
     })
     .await?;
     let (files, fixture) = initialized?;
     let socket = Socket::bind(&socket)?;
-    let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    println!("Locked, experimental HTTP on {}", tcp.local_addr()?);
+    let tcp = TcpListener::bind(address).await?;
+    let kind = if experimental {
+        "experimental HTTP"
+    } else {
+        "HTTP"
+    };
+    println!("Locked, {kind} on {}", tcp.local_addr()?);
     let gate = Arc::new(Gate::new());
     let mut clients = JoinSet::new();
     let (stop_control, _) = watch::channel(());
@@ -494,8 +512,11 @@ async fn serve(
         files: files.clone(),
         bytes_per_second: scrub_rate,
     });
-    let experimental = files_http::routes(gate.clone(), files);
-    let app = router(gate.clone()).merge(experimental);
+    let app = runtime_router(gate.clone(), experimental).merge(files_http::file_routes(
+        gate.clone(),
+        files,
+        experimental,
+    ));
     let mut http = tokio::spawn(
         axum::serve(tcp, app)
             .with_graceful_shutdown(async move {
@@ -535,6 +556,12 @@ async fn serve(
     // async wrapper would detach the blocking task.
     while clients.join_next().await.is_some() {}
     outcome
+}
+
+pub async fn serve_production(args: &[String]) -> Result<()> {
+    let (data, address, socket) = crate::config::server_args(args)?;
+    let socket = socket.unwrap_or_else(|| PathBuf::from(SOCKET));
+    serve(data, socket, &address, false, true, 1_048_576).await
 }
 
 pub fn handles(command: &str) -> bool {
@@ -579,7 +606,8 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
         return serve(
             data.ok_or(USAGE)?,
             path,
-            port.unwrap_or(3000),
+            &format!("127.0.0.1:{}", port.unwrap_or(3000)),
+            true,
             strict,
             scrub_rate.unwrap_or(1_048_576),
         )

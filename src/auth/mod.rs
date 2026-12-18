@@ -8,6 +8,10 @@ use std::{collections::HashMap, sync::Mutex};
 
 pub const MIN_PASSWORD_LEN: usize = 8;
 
+#[allow(
+    dead_code,
+    reason = "Shared account validation for RFS2 administration"
+)]
 pub fn validate_username(username: &str) -> Result<(), &'static str> {
     if !(3..=64).contains(&username.len())
         || !username
@@ -47,7 +51,9 @@ pub fn verify_password(password: &str, account: &UserAccount) -> bool {
 #[derive(Clone, Debug)]
 pub struct Session {
     pub user_id: String,
+    #[allow(dead_code, reason = "Retained for administrative authorization")]
     pub role: UserRole,
+    #[allow(dead_code, reason = "Retained for versioned session checks")]
     pub auth_version: u64,
 }
 
@@ -97,12 +103,14 @@ impl SessionStore {
             .clear();
     }
 
+    #[allow(dead_code, reason = "Retained for account-level session revocation")]
     pub fn revoke_user(&self, id: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.retain(|_, session| session.user_id != id);
         }
     }
 
+    #[allow(dead_code, reason = "Retained for GUI logout")]
     pub fn remove(&self, token: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(token);
