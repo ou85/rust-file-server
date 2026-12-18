@@ -23,6 +23,7 @@ impl MetadataStore {
             }
             other => std::io::Error::other(format!("Could not open existing database: {other}")),
         })?;
+        crate::key_store::reject_fixture(&db)?;
         Ok(Self { db })
     }
     #[cfg(test)]
@@ -37,6 +38,7 @@ impl MetadataStore {
 
     pub fn new(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
         let db = Database::create(&config.metadata_path)?;
+        crate::key_store::reject_fixture(&db)?;
         let transaction = db.begin_write()?;
         {
             let _ = transaction.open_table(FILES)?;

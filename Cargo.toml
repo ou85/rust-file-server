@@ -6,12 +6,15 @@ edition = "2024"
 
 [dependencies]
 aes-gcm = "0.11.0"
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["zeroize"] }
 axum = { version = "0.8.9", features = ["multipart"] }
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 base64 = "0.22.1"
 bcrypt = "0.19.2"
 bytes = "1.12.0"
+chacha20poly1305 = { version = "=0.10.1", default-features = false }
+getrandom = "=0.4.2"
+hkdf = "=0.13.0"
 dotenvy = "0.15.7"
 futures = "0.3"
 hex = "0.4"
@@ -22,8 +25,10 @@ redb = "4.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.0"
+subtle = "=2.6.1"
 tokio = { version = "1.52.3", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 uuid = { version = "1.23.4", features = ["v4"] }
+zeroize = "=1.8.2"

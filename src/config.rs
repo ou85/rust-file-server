@@ -153,7 +153,10 @@ pub fn usage() -> String {
          --data-dir <PATH>  data directory (also configurable with RFS_DATA_DIR)\n\
          init               create the first administrator account\n\
          list-users [--data-dir PATH]  list local accounts\n\
-         reset-password USERNAME [--data-dir PATH]  reset an account password offline",
+         reset-password USERNAME [--data-dir PATH]  reset an account password offline\n\n\
+         argon2-bench [--repeats N]  measure synthetic Argon2id profiles\n\
+         key-fixture-init | verify-master-password | change-master-password | rotate-rfs-key\n\
+         Run key commands with --help for offline RFS-035 fixture usage.",
         std::env::args().next().unwrap_or_else(|| "rfs".to_string())
     )
 }

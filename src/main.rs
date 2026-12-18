@@ -4,6 +4,8 @@ mod blob_store;
 mod config;
 mod crypto;
 mod domain;
+mod key_cli;
+mod key_store;
 mod metadata;
 mod tools;
 mod web;
@@ -32,6 +34,9 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(command) = args.get(1).filter(|arg| key_cli::handles(arg)) {
+        return key_cli::run(command, &args[2..]);
+    }
     if !matches!(
         args.get(1).map(String::as_str),
         Some("list-users" | "reset-password")

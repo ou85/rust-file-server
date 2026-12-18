@@ -10,8 +10,8 @@
 | RFS-031 | RustCrypto Benchmark | DONE |
 | RFS-032 | Network Benchmark | CANCELLED |
 | RFS-033 | Algorithm Selection | DONE |
-| RFS-034 | Cryptographic Architecture Design | IN PROGRESS |
-| RFS-035 | Master Password and Key Management | PLANNED |
+| RFS-034 | Cryptographic Architecture Design | DONE |
+| RFS-035 | Master Password and Key Management | IN PROGRESS |
 | RFS-036 | Memory Protection | PLANNED |
 | RFS-037 | RFS2 Encrypted File Format | PLANNED |
 | RFS-038 | Data Integrity and Verification | PLANNED |
@@ -23,9 +23,10 @@
 
 Начать с [архитектуры и аудита](RFS2-ARCHITECTURE.md),
 [результатов бенчмарков](CRYPTO-BENCHMARK.md) и [модели угроз](RFS2-THREAT-MODEL.md).
-RFS-034 ограничен документацией. Смену статуса и старт RFS-035 подтверждает
-владелец отдельно. До подтверждения этот план не даёт разрешения на правки
-кода, работу на Raspberry Pi или deployment. База аудита — `e35cd23`.
+RFS-034 завершён. Владелец отдельно подтвердил начало RFS-035. Этап работает
+с офлайн-фикстурами, а работа на Raspberry Pi ограничена ручным
+диагностическим прогоном владельца. База аудита — `e35cd23`. RFS-036
+требует отдельного разрешения.
 
 Не пересматривать утверждённые XChaCha20-Poly1305, 256/192/128 бит,
 блок 1 МиБ, Argon2id, Redb, случайный RFS_KEY, `data/rfs.key` и отдельные
@@ -49,29 +50,29 @@ User Key. В 0.2.0 AES-GCM отсутствует в графе основног
 - **Цель и модули.** Определить реализации мастер-пароля, версионированного
   `rfs.key`, User Key envelopes и переходов поколений. Изменить
   `src/crypto`, `src/domain`, `src/metadata`, `src/tools/password.rs`,
-  CLI в `src/main.rs` и пути в `src/config.rs`. Добавить Unix control socket,
-  состояния и gate в `src/app.rs`/`src/web`. Проверять офлайн ротацию на
-  тестовом хранилище RFS2 через fixture, до подключения штатного init.
+  CLI в `src/main.rs` и пути в `src/config.rs`. Проверять офлайн ротацию на
+  синтетической фикстуре до подключения штатного init. Unix-сокет и полный
+  автомат состояний перенесены в RFS-036 по границам утверждённого задания.
 - **Зависимости.** RustCrypto `chacha20poly1305` и `hkdf` новые для
   основного пакета. Выбрать и закрепить совместимые версии на реализации;
   `argon2`, `sha2`, `rand`, `libc`, Tokio и Redb уже есть.
-- **Приёмка и тесты.** Точные форматы, векторы, ограничение KDF до allocation,
-  отказ неверного пароля, неправильного peer UID и подмены конвертов.
-  Калибровка Argon2id на Pi 4 в контролируемой среде. Failpoints для каждого
-  fsync/rename/commit, парная сверка поколений, безопасный повтор. Тесты
-  перезагрузки, Locked-HTTP, сессий и конкурентных переходов. CLI recovery
-  обновляет только учётные данные.
+- **Приёмка и тесты.** Точные форматы, векторы, ограничение KDF до
+  выделения памяти, отказ при неверном пароле и подмене конвертов.
+  Диагностика Argon2id для ручной калибровки на Pi 4. Failpoints записи,
+  fsync/rename/commit, сверка поколений и безопасный повтор. Регрессия
+  прежнего CLI recovery, HTTP и сессий.
 - **Риски и порядок.** Неполный commit, перезапись при ошибке sync,
   удержание KEK и локальный DoS. Зависит от отдельного утверждения RFS-034
   и решения об операторском UID и целевом профиле KDF.
 
 ## RFS-036 — Memory Protection
 
-- **Цель и модули.** Защищённые буферы и оперативный жизненный цикл секретов
-  в `src/crypto`, `src/tools/password.rs`, `src/app.rs`, control socket,
-  signal handling, `src/web` и профиле systemd.
-- **Зависимости.** `zeroize` как прямая зависимость; проверить features и
-  реализацию стирания у KDF/AEAD. `libc` и Tokio уже есть.
+- **Цель и модули.** Полный автомат Locked/Unlocked, Unix-сокет,
+  защищённая память и оперативный жизненный цикл секретов в `src/crypto`,
+  `src/tools/password.rs`, `src/app.rs`, signal handling, `src/web` и
+  профиле systemd.
+- **Зависимости.** Использовать `zeroize` из RFS-035, проверить features и
+  очистку рабочих контекстов KDF/AEAD. `libc` и Tokio уже есть.
 - **Приёмка и тесты.** У ключей нет клонирования и печати; lock при
   backpressure прекращает выдачу и освобождает контексты, SIGINT/SIGTERM
   очищают контролируемые буферы. Проверить восстановление echo, отказ
@@ -79,7 +80,7 @@ User Key. В 0.2.0 AES-GCM отсутствует в графе основног
   после sticky-запроса без следующего poll. Внутренние копии библиотек
   и ОС описать отдельно.
 - **Риски и порядок.** RLIMIT_MEMLOCK, особенности WSL2, отмена без
-  уничтожения секретов, sink с удержанием чанка. Нужны ключи и gate RFS-035;
+  уничтожения секретов, sink с удержанием чанка. Нужно ядро ключей RFS-035;
   файловый кодек RFS-037 использует утверждённые правила владения.
 
 ## RFS-037 — RFS2 Encrypted File Format
