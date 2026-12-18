@@ -35,6 +35,13 @@ src/
 └── main.rs
 ```
 
+## Phase 3 design
+
+- [Phase 3 roadmap](docs/PHASE-3-ROADMAP.md)
+- [RFS2 architecture and current-code audit](docs/RFS2-ARCHITECTURE.md)
+- [Cryptographic benchmark results](docs/CRYPTO-BENCHMARK.md)
+- [RFS2 threat model](docs/RFS2-THREAT-MODEL.md)
+
 ## Roadmap
 
 ### Storage
