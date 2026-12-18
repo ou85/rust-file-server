@@ -16,6 +16,15 @@ pub struct MetadataStore {
 }
 
 impl MetadataStore {
+    pub fn open_existing(path: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let db = Database::open(path).map_err(|error| match error {
+            redb::DatabaseError::DatabaseAlreadyOpen => {
+                std::io::Error::other("Database is busy; stop the server or other process using it")
+            }
+            other => std::io::Error::other(format!("Could not open existing database: {other}")),
+        })?;
+        Ok(Self { db })
+    }
     #[cfg(test)]
     pub(crate) fn insert_invalid_record(&self, id: &str) {
         let transaction = self.db.begin_write().unwrap();

@@ -139,6 +139,23 @@ The command asks for an administrator name (default: `admin`) and a password twi
 Passwords are stored as Argon2id hashes in `metadata.redb` and must contain at least
 8 characters. A normal server start refuses to run until this step is complete.
 
+### Offline account recovery
+
+Stop the server before using the recovery commands. They open the existing
+database exclusively and do not start the HTTP server.
+
+```bash
+filesrv list-users --data-dir /path/to/data
+filesrv reset-password USERNAME --data-dir /path/to/data
+```
+
+`--data-dir` is optional and follows the usual `RFS_DATA_DIR` and executable
+directory defaults. Reset requires an interactive terminal and asks for the new
+password twice with echo disabled. It clears the password-change requirement and
+invalidates existing sessions. Inactive accounts stay inactive. Accounts pending
+deletion cannot be reset. Account identifiers, encryption keys and files remain
+available after recovery.
+
 ### Accounts and file access
 
 Sign in as an administrator and open **Users**. Enter a unique username, a

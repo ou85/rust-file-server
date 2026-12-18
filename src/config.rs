@@ -106,6 +106,17 @@ impl Config {
     }
 }
 
+pub fn recovery_data_dir(args: &[String]) -> Result<PathBuf, ConfigError> {
+    match args {
+        [] => std::env::var_os("RFS_DATA_DIR")
+            .map(PathBuf::from)
+            .map(Ok)
+            .unwrap_or_else(default_data_dir),
+        [flag, path] if flag == "--data-dir" && !path.is_empty() => Ok(PathBuf::from(path)),
+        _ => Err(ConfigError::Arguments("Expected [--data-dir PATH]".into())),
+    }
+}
+
 fn bind_address(local_only: bool) -> Result<String, ConfigError> {
     let port = match std::env::var("PORT") {
         Ok(value) => value,
@@ -140,7 +151,9 @@ pub fn usage() -> String {
          By default the server listens on 0.0.0.0 and stores data next to the executable.\n\
          --local            listen only on 127.0.0.1\n\
          --data-dir <PATH>  data directory (also configurable with RFS_DATA_DIR)\n\
-         init               create the first administrator account",
+         init               create the first administrator account\n\
+         list-users [--data-dir PATH]  list local accounts\n\
+         reset-password USERNAME [--data-dir PATH]  reset an account password offline",
         std::env::args().next().unwrap_or_else(|| "rfs".to_string())
     )
 }
