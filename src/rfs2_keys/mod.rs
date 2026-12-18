@@ -67,7 +67,7 @@ impl SecretKey {
         bool::from(self.0.ct_eq(&*other.0))
     }
 
-    fn cipher(&self) -> XChaCha20Poly1305 {
+    pub(crate) fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&*self.0).into())
     }
 
@@ -361,12 +361,27 @@ pub fn unwrap_user(
     owner: &[u8; 16],
     encoded: &[u8],
 ) -> Result<SecretKey> {
+    open_user(
+        ring.key(generation)?,
+        &ring.installation,
+        generation,
+        owner,
+        encoded,
+    )
+}
+
+pub fn open_user(
+    root: &SecretKey,
+    installation: &[u8; 16],
+    generation: u64,
+    owner: &[u8; 16],
+    encoded: &[u8],
+) -> Result<SecretKey> {
     if encoded.len() != 81 || encoded[0] != 1 || encoded[1..9] != generation.to_le_bytes() {
         return Err(invalid("Invalid user key envelope or generation"));
     }
-    let (info, aad) = user_material(&ring.installation, owner, generation);
-    ring.key(generation)?
-        .derive(&ring.installation, &info)?
+    let (info, aad) = user_material(installation, owner, generation);
+    root.derive(installation, &info)?
         .unseal(&encoded[9..33], &aad, &encoded[33..])
 }
 

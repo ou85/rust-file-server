@@ -1121,7 +1121,10 @@ async fn stream_file(
     Ok((StatusCode::OK, resp_headers, Body::from_stream(stream)).into_response())
 }
 
-fn parse_single_range(range: Option<&str>, file_size: u64) -> Result<Option<(u64, u64)>, ()> {
+pub(crate) fn parse_single_range(
+    range: Option<&str>,
+    file_size: u64,
+) -> Result<Option<(u64, u64)>, ()> {
     let Some(range) = range else {
         return Ok(None);
     };
@@ -1155,7 +1158,7 @@ fn parse_single_range(range: Option<&str>, file_size: u64) -> Result<Option<(u64
     Ok(Some((start, end)))
 }
 
-fn inline_safe(mime: &str, filename: &str) -> bool {
+pub(crate) fn inline_safe(mime: &str, filename: &str) -> bool {
     matches!(
         mime,
         "image/png"
@@ -1201,7 +1204,11 @@ fn is_text_preview(filename: &str, mime: &str) -> bool {
     )
 }
 
-fn secure_file_headers(mime: &str, filename: &str, inline: bool) -> ApiResult<HeaderMap> {
+pub(crate) fn secure_file_headers(
+    mime: &str,
+    filename: &str,
+    inline: bool,
+) -> ApiResult<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,

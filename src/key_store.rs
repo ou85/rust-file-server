@@ -464,7 +464,12 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-pub fn init_fixture(path: &Path, password: &[u8], profile: Profile) -> Result<()> {
+pub fn init_fixture(
+    path: &Path,
+    password: &[u8],
+    profile: Profile,
+    login_hash: Option<&str>,
+) -> Result<()> {
     let parent_path = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -505,7 +510,8 @@ pub fn init_fixture(path: &Path, password: &[u8], profile: Profile) -> Result<()
             let user = serde_json::json!({
                 "id": id.to_string(), "username": name, "active": name == "synthetic-active",
                 "deletion_pending": name == "synthetic-inactive",
-                "role": "user", "auth_version": 1, "password_change_required": true,
+                "role": "user", "auth_version": 1, "password_change_required": name != "synthetic-active" || login_hash.is_none(),
+                "password_hash": if name == "synthetic-active" { login_hash.unwrap_or("") } else { "" },
                 "encrypted_data_key": STANDARD.encode(wrapped),
             });
             users.insert(id.to_string().as_str(), user.to_string().as_str())?;
@@ -524,3 +530,5 @@ pub fn init_fixture(path: &Path, password: &[u8], profile: Profile) -> Result<()
 
 #[cfg(test)]
 mod tests;
+
+pub mod files;

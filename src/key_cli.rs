@@ -5,7 +5,7 @@ use std::{error::Error, path::PathBuf, process::Command, time::Instant};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const HELP: &str = "RFS-035 test fixtures only
-  key-fixture-init --data-dir PATH [--profile standard|strong|hardened]
+  key-fixture-init --data-dir PATH [--profile standard|strong|hardened] [--file-login]
   verify-master-password --data-dir PATH
   change-master-password --data-dir PATH [--profile standard|strong|hardened]
   rotate-rfs-key --data-dir PATH --backup-dir EXISTING_PRIVATE_DIRECTORY [--resume]
@@ -69,6 +69,7 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
 
     let (mut data, mut backup, mut selected) = (None, None, None);
     let mut resume = false;
+    let mut file_login = false;
     let mut iter = args.iter();
     while let Some(option) = iter.next() {
         match option.as_str() {
@@ -76,6 +77,7 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
             "--backup-dir" if command == "rotate-rfs-key" && backup.is_none() => {
                 backup = Some(PathBuf::from(iter.next().ok_or(HELP)?));
             }
+            "--file-login" if command == "key-fixture-init" && !file_login => file_login = true,
             "--resume" if command == "rotate-rfs-key" && !resume => resume = true,
             "--profile"
                 if matches!(command, "key-fixture-init" | "change-master-password")
@@ -89,10 +91,18 @@ pub fn run(command: &str, args: &[String]) -> Result<()> {
     let data = data.ok_or(HELP)?;
     rust_file_server::secure_memory::configure(true)?;
     if command == "key-fixture-init" {
+        let master = new_password()?;
+        let login_hash = if file_login {
+            let password = crate::tools::password::prompt_hidden("Synthetic HTTP password: ")?;
+            Some(crate::auth::hash_password(&password)?)
+        } else {
+            None
+        };
         key_store::init_fixture(
             &data,
-            new_password()?.as_bytes(),
+            master.as_bytes(),
             selected.unwrap_or(Profile::DEFAULT_ENVELOPE),
+            login_hash.as_deref(),
         )?;
         println!("Offline key-management fixture created");
         return Ok(());

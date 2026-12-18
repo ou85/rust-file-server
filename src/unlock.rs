@@ -46,7 +46,8 @@ enum Phase {
 
 struct Lifecycle {
     phase: Phase,
-    key: Option<SecretKey>,
+    key: Option<Arc<SecretKey>>,
+    bodies: watch::Sender<()>,
     operations: watch::Sender<()>,
 }
 
@@ -61,6 +62,7 @@ impl Gate {
             lifecycle: Mutex::new(Lifecycle {
                 phase: Phase::Locked,
                 key: None,
+                bodies: watch::channel(()).0,
                 operations: watch::channel(()).0,
             }),
             sessions: SessionStore::new(),
@@ -89,7 +91,7 @@ impl Gate {
         } else {
             Phase::Locked
         };
-        state.key = key;
+        state.key = key.map(Arc::new);
         state.phase == Phase::Unlocked
     }
 
@@ -115,6 +117,7 @@ impl Gate {
             };
             self.sessions.revoke_all();
             state.operations.send_replace(());
+            state.bodies.send_replace(());
             state.operations.clone()
         };
         if tokio::time::timeout(DRAIN_TIMEOUT, operations.closed())
@@ -384,8 +387,11 @@ async fn serve(data: PathBuf, socket: PathBuf, port: u16, strict: bool) -> Resul
     let mut clients = JoinSet::new();
     let (stop_control, _) = watch::channel(());
     let (shutdown, http_stop) = tokio::sync::oneshot::channel();
+    let files = Arc::new(crate::key_store::files::Files::open(fixture.clone())?);
+    let experimental = files_http::routes(gate.clone(), files);
+    let app = router(gate.clone()).merge(experimental);
     let mut http = tokio::spawn(
-        axum::serve(tcp, router(gate.clone()))
+        axum::serve(tcp, app)
             .with_graceful_shutdown(async move {
                 let _ = http_stop.await;
             })
@@ -514,3 +520,5 @@ async fn client(command: &str, path: &Path, strict: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+mod files_http;

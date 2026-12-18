@@ -12,8 +12,8 @@
 | RFS-033 | Algorithm Selection | DONE |
 | RFS-034 | Cryptographic Architecture Design | DONE |
 | RFS-035 | Master Password and Key Management | DONE |
-| RFS-036 | Memory Protection | IN PROGRESS |
-| RFS-037 | RFS2 Encrypted File Format | PLANNED |
+| RFS-036 | Memory Protection | DONE |
+| RFS-037 | RFS2 Encrypted File Format | IN PROGRESS |
 | RFS-038 | Data Integrity and Verification | PLANNED |
 | RFS-039 | Clean Server Initialization | PLANNED |
 | RFS-040 | Security Audit and Stress Testing | PLANNED |
@@ -86,14 +86,26 @@ User Key. В 0.2.0 AES-GCM отсутствует в графе основног
 
 ## RFS-037 — RFS2 Encrypted File Format
 
-- **Цель и модули.** Ввести бинарный формат, detached tags для header,
-  blocks и footer, Range и проверку bounded I/O. Изменить `src/crypto`,
-  `src/blob_store`, `src/domain/id.rs`, `src/metadata`, `src/app.rs`,
-  `src/web/mod.rs` и фикстуры. Исключить Legacy Crypto, AES и
-  `Config.encryption_key`, удалить его встраивание из `build.rs` и
-  зависимость build-time от `.env`. Пересмотреть ownerless `demo` и `keygen`.
-- **Зависимости.** Использовать библиотеки RFS-035/036; убрать `aes-gcm` из
-  основного Cargo.toml/lock и проверить граф. Бенчмарк остаётся отдельным.
+Обязательно сохранить характеристики производительности 0.1.0:
+параллельное скачивание, потоковая передача крупных файлов и отзывчивая
+перемотка видео. HTTP Range вычисляет физический offset напрямую и проверяет
+только затронутые блоки после проверки заголовка, footer и размера.
+Проверить 206/416, Content-Range/Content-Length, отмену и backpressure.
+Криптография и файловый I/O выполняются вне Tokio runtime с ограниченным
+числом работ, без удержания Redb или общей блокировки на время передачи.
+Измерить локально CPU, RSS, задержку первого байта и throughput с 1/4/8/16
+передачами. Полный scrub относится к RFS-038, длительные многогигабайтные
+стресс-тесты и контроль хвостовой задержки при перемотке — критерий RFS-040.
+
+- **Цель и модули.** Формат и detached tags реализованы в `src/rfs2_file.rs`,
+  публикация в `src/key_store/files.rs`, Range и ограниченный I/O в
+  `src/unlock/files_http.rs`. Промежуточная сборка использует отдельный
+  экспериментальный сервер RFS2. При снятии RFS1-пути убрать AES,
+  `Config.encryption_key`, встраивание в `build.rs` и build-time зависимость
+  от `.env`. Пересмотреть ownerless `demo` и `keygen` перед релизом.
+- **Зависимости.** Использовать библиотеки RFS-035/036. Пока сохранён штатный
+  RFS1-путь, его зависимости нужны. В графе приложения 0.2.0 AES-GCM
+  отсутствует. Бенчмарк остаётся отдельным.
 - **Приёмка и тесты.** Векторы HKDF/AEAD и golden bytes, пустой файл,
   1 байт, ровно блок, последний неполный, крупный поток, Range через
   границу, неверный owner/revision, перестановка, дублирование, усечение,

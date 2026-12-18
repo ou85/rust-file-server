@@ -133,7 +133,7 @@ fn rotate_fixture_recovers_from_transaction_and_backup_boundaries() {
     let data = root.0.join("fixture");
     let backups = root.0.join("backups");
     new_directory(&backups).unwrap();
-    init_fixture(&data, PASSWORD, Profile::STANDARD).unwrap();
+    init_fixture(&data, PASSWORD, Profile::STANDARD, None).unwrap();
     let original = {
         let store = Fixture::open(&data).unwrap();
         assert!(Fixture::open(&data).is_err());
@@ -202,7 +202,7 @@ fn mismatch_is_detected_before_writing() {
     let data = root.0.join("fixture");
     let backups = root.0.join("backups");
     new_directory(&backups).unwrap();
-    init_fixture(&data, PASSWORD, Profile::STANDARD).unwrap();
+    init_fixture(&data, PASSWORD, Profile::STANDARD, None).unwrap();
     let store = Fixture::open(&data).unwrap();
     let mut state = State::load(&store.db).unwrap();
     let bytes = store.key_bytes().unwrap();
