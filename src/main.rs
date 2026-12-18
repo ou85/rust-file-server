@@ -24,7 +24,17 @@ async fn main() -> std::process::ExitCode {
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .init();
-    match run().await {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|command| command == "verify") {
+        return match verify(&args[2..]).await {
+            Ok(code) => std::process::ExitCode::from(code),
+            Err(error) => {
+                tracing::error!(%error, "Verification did not complete");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
+    match run(args).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = %error, "Application failed");
@@ -33,8 +43,47 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+async fn verify(args: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
+    const USAGE: &str = "Usage: rust-file-server verify --full [--data-dir PATH]";
+    if matches!(args, [option] if option == "--help" || option == "-h") {
+        println!("{USAGE}");
+        return Ok(0);
+    }
+    let (option, rest) = args.split_first().ok_or(USAGE)?;
+    if option != "--full" {
+        return Err(USAGE.into());
+    }
+    let data = config::recovery_data_dir(rest)?;
+    use rust_file_server::secure_memory::{self, SecretPage};
+    secure_memory::configure(true)?;
+    let fixture = tokio::task::spawn_blocking(move || {
+        key_store::files::OfflineStore::open(&data).map_err(|error| error.to_string())
+    })
+    .await??;
+    let mut secret = SecretPage::new(1026)?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let len = tokio::select! {
+        result = tools::password::prompt_master_into(&mut secret) => result?,
+        _ = term.recv() => return Err("Verification interrupted".into()),
+        _ = interrupt.recv() => return Err("Verification interrupted".into()),
+    };
+    // A single blocking worker owns the key and fixture for the entire pass.
+    // On interruption, the OS can terminate safely because the scan is read-only.
+    let worker = tokio::task::spawn_blocking(move || {
+        let ring = fixture.unlock(&secret[..len]);
+        drop(secret);
+        ring.and_then(|ring| fixture.verify(&ring))
+            .map_err(|error| error.to_string())
+    });
+    tokio::select! {
+        result = worker => Ok(result??),
+        _ = term.recv() => std::process::exit(2),
+        _ = interrupt.recv() => std::process::exit(2),
+    }
+}
+
+async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = args.get(1).filter(|arg| unlock::handles(arg)) {
         return unlock::run(command, &args[2..]).await;
     }

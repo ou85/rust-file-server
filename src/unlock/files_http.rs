@@ -83,7 +83,10 @@ impl Service {
 pub(super) fn routes(gate: Arc<Gate>, files: Arc<Files>) -> Router {
     Router::new()
         .route("/experimental/login", post(login))
-        .route("/experimental/files/{id}", get(download).merge(put(upload)))
+        .route(
+            "/experimental/files/{id}",
+            get(download).merge(put(upload)).delete(delete),
+        )
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Service {
             gate,
@@ -187,6 +190,35 @@ async fn upload(
         Json(serde_json::json!({ "size": size })),
     )
         .into_response())
+}
+
+async fn delete(
+    State(service): State<Service>,
+    jar: CookieJar,
+    Path(id): Path<String>,
+) -> HttpResult<StatusCode> {
+    let (job, owner, _) = service.admit(Some(&jar))?;
+    let owner = owner.expect("authenticated request has owner");
+    let id = Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let deleted = tokio::task::spawn_blocking(move || {
+        service
+            .files
+            .delete(&owner, id, || job.cancelled())
+            .map_err(|error| {
+                if job.cancelled() {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    internal(error)
+                }
+            })
+    })
+    .await
+    .map_err(internal)??;
+    Ok(if deleted {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    })
 }
 
 #[derive(Default, serde::Deserialize)]

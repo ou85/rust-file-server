@@ -268,7 +268,7 @@ impl Keyring {
         Ok(bytes)
     }
 
-    pub fn open(bytes: &[u8], password: &[u8]) -> Result<Self> {
+    pub fn inspect(bytes: &[u8]) -> Result<(Profile, [u8; 16], std::ops::RangeInclusive<u64>)> {
         if !matches!(bytes.len(), 136 | MAX_ENVELOPE)
             || &bytes[..8] != MAGIC
             || bytes[8..11] != [1, 1, 1]
@@ -288,8 +288,14 @@ impl Keyring {
         {
             return Err(invalid("Invalid key generations or duplicate nonce"));
         }
-        let kek = profile.derive(password, bytes[24..40].try_into().unwrap())?;
         let installation = bytes[40..56].try_into().unwrap();
+        let last = generation(&bytes[bytes.len() - ENTRY..]);
+        Ok((profile, installation, first..=last))
+    }
+
+    pub fn open(bytes: &[u8], password: &[u8]) -> Result<Self> {
+        let (profile, installation, _) = Self::inspect(bytes)?;
+        let kek = profile.derive(password, bytes[24..40].try_into().unwrap())?;
         let mut entries = Vec::new();
         for entry in bytes[HEADER..].as_chunks::<ENTRY>().0 {
             let aad = [
@@ -299,7 +305,7 @@ impl Keyring {
             ]
             .concat();
             entries.push((
-                generation(entry),
+                u64::from_le_bytes(entry[..8].try_into().unwrap()),
                 kek.unseal(&entry[8..32], &aad, &entry[32..])?,
             ));
         }

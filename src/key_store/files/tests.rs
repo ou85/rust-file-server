@@ -74,7 +74,7 @@ fn durable_publication_checkpoints_keep_previous_revision_until_commit() {
     drop(files);
     drop(fixture);
     let reopened = Arc::new(Fixture::open(&root).unwrap());
-    let files = Files::open(reopened.clone()).unwrap();
+    let mut files = Files::open(reopened.clone()).unwrap();
     assert_eq!(files.open_file(&key, &owner, id).unwrap().unwrap().1, 0);
     let read = reopened.db.begin_read().unwrap();
     assert!(
@@ -86,6 +86,27 @@ fn durable_publication_checkpoints_keep_previous_revision_until_commit() {
             .is_some()
     );
     drop(read);
+    files.reconcile(|_| Ok(())).unwrap();
+    let tx = reopened.db.begin_read().unwrap();
+    assert!(
+        tx.open_table(PENDING)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(
+        tx.open_table(RETIRED)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert_eq!(fs::read_dir(root.join(BLOBS_DIR)).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join(PARTIAL_DIR)).unwrap().count(), 0);
+    drop(tx);
     drop(files);
     drop(reopened);
     fs::remove_dir_all(root).unwrap();

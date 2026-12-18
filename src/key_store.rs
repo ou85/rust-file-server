@@ -52,11 +52,14 @@ struct State {
 }
 
 impl State {
-    fn load(db: &Database) -> Result<Self> {
+    fn load(db: &impl ReadableDatabase) -> Result<Self> {
         let tx = db.begin_read()?;
-        let table = tx
-            .open_table(STATE)
-            .map_err(|_| "Not an RFS-035 test fixture")?;
+        let table = match tx.open_table(STATE) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                return Err("Not an RFS-035 test fixture".into());
+            }
+            result => result?,
+        };
         let row = table.get(MARKER)?.ok_or("RFS-035 fixture marker missing")?;
         let bytes: &[u8; 24] = row
             .value()
@@ -255,16 +258,20 @@ pub struct Fixture {
     _lock: File,
 }
 
+fn lock_fixture(path: &Path) -> Result<(File, File)> {
+    let dir = private_directory(path)?;
+    let lock = private_file(&proc_path(&dir).join(".key-management.lock"), true)?;
+    // flock locks this open file description for the lifetime of the fixture.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((dir, lock))
+}
+
 impl Fixture {
     pub fn open(path: &Path) -> Result<Self> {
-        let dir = private_directory(path)?;
-        let directory = proc_path(&dir);
-        let lock = private_file(&directory.join(".key-management.lock"), true)?;
-        // flock locks this open file description for the lifetime of the fixture.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let database_file = private_file(&directory.join(DB_FILE), true)?;
+        let (dir, lock) = lock_fixture(path)?;
+        let database_file = private_file(&proc_path(&dir).join(DB_FILE), true)?;
         let db = Database::open(proc_path(&database_file))?;
         State::load(&db)?;
         Ok(Self {
@@ -291,7 +298,11 @@ impl Fixture {
     }
 
     pub fn check_key_file(&self) -> Result<()> {
-        self.key_bytes()?;
+        let state = State::load(&self.db)?;
+        let (_, installation, generations) = Keyring::inspect(&self.key_bytes()?)?;
+        if installation != state.installation || !generations.contains(&state.generation) {
+            return Err("rfs.key does not match the active installation and generation".into());
+        }
         Ok(())
     }
 

@@ -163,6 +163,20 @@ invalidates existing sessions. Inactive accounts stay inactive. Accounts pending
 deletion cannot be reset. Account identifiers, encryption keys and files remain
 available after recovery.
 
+### Offline RFS2 storage verification
+
+Stop the experimental RFS2 server and run:
+
+```bash
+./rust-file-server verify --full --data-dir /path/to/data
+```
+
+Enter the master password at the hidden terminal prompt. The command
+authenticates complete RFS2 revisions and reports defects and an aggregate
+result. Exit status 0 means the snapshot passed, 1 means defects were found,
+and 2 means verification could not complete. Restore damaged data from a
+valid backup. See the [RFS2 recovery and backup policy](docs/RFS2-ARCHITECTURE.md#проверка-целостности-восстановление-и-резервирование).
+
 ### Accounts and file access
 
 Sign in as an administrator and open **Users**. Enter a unique username, a

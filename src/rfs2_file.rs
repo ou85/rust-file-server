@@ -206,6 +206,77 @@ impl<W: Write> Writer<W> {
     }
 }
 
+// A journaled upload can stop anywhere while writing the header. Check every
+// available identity byte before treating the partial as owned by that journal.
+pub fn check_partial(mut input: impl Read, identity: Identity) -> io::Result<()> {
+    let mut prefix = [0; 80];
+    let mut length = 0;
+    while length < prefix.len() {
+        match input.read(&mut prefix[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    if prefix[..length] != identity.header()[..length] {
+        return Err(bad("RFS2 partial header does not match file identity"));
+    }
+    Ok(())
+}
+
+pub fn check_structure(
+    mut input: impl Read + Seek,
+    identity: Identity,
+    size: Option<u64>,
+) -> io::Result<u64> {
+    let (physical, _, footer) = read_boundaries(&mut input, identity, size)?;
+    check_extent(physical, &footer, size)
+}
+
+fn read_boundaries(
+    input: &mut (impl Read + Seek),
+    identity: Identity,
+    size: Option<u64>,
+) -> io::Result<(u64, [u8; HEADER as usize], [u8; FOOTER as usize])> {
+    let physical = input.seek(SeekFrom::End(0))?;
+    if physical < HEADER + FOOTER
+        || size
+            .map(encoded_len)
+            .transpose()?
+            .is_some_and(|n| n != physical)
+    {
+        return Err(bad("RFS2 physical size mismatch"));
+    }
+    input.seek(SeekFrom::Start(0))?;
+    let mut header = [0; HEADER as usize];
+    input.read_exact(&mut header)?;
+    if header[..80] != identity.header() {
+        return Err(bad("RFS2 invalid header format, version or file identity"));
+    }
+    input.seek(SeekFrom::Start(physical - FOOTER))?;
+    let mut footer = [0; FOOTER as usize];
+    input.read_exact(&mut footer)?;
+    Ok((physical, header, footer))
+}
+
+fn check_extent(
+    physical: u64,
+    footer: &[u8; FOOTER as usize],
+    size: Option<u64>,
+) -> io::Result<u64> {
+    let declared_size = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+    if size.is_some_and(|size| size != declared_size)
+        || footer[..8] != blocks(declared_size).to_le_bytes()
+    {
+        return Err(bad("RFS2 footer counts do not match extent"));
+    }
+    if encoded_len(declared_size)? != physical {
+        return Err(bad("RFS2 physical size mismatch"));
+    }
+    Ok(declared_size)
+}
+
 pub struct Reader<R> {
     input: R,
     context: Context,
@@ -214,16 +285,7 @@ pub struct Reader<R> {
 
 impl<R: Read + Seek> Reader<R> {
     pub fn open(mut input: R, identity: Identity, size: u64, user: &SecretKey) -> io::Result<Self> {
-        let physical = input.seek(SeekFrom::End(0))?;
-        if physical != encoded_len(size)? {
-            return Err(bad("RFS2 physical size mismatch"));
-        }
-        input.seek(SeekFrom::Start(0))?;
-        let mut header = [0; HEADER as usize];
-        input.read_exact(&mut header)?;
-        if header[..80] != identity.header() {
-            return Err(bad("RFS2 header does not match file identity"));
-        }
+        let (physical, header, footer) = read_boundaries(&mut input, identity, Some(size))?;
         let context = Context::new(identity, user)?;
         context
             .open(
@@ -233,9 +295,6 @@ impl<R: Read + Seek> Reader<R> {
                 header[80..].try_into().unwrap(),
             )
             .map_err(|_| bad("RFS2 header tag failed"))?;
-        input.seek(SeekFrom::Start(physical - FOOTER))?;
-        let mut footer = [0; FOOTER as usize];
-        input.read_exact(&mut footer)?;
         context
             .open(
                 FOOTER_COUNTER,
@@ -244,9 +303,7 @@ impl<R: Read + Seek> Reader<R> {
                 footer[16..].try_into().unwrap(),
             )
             .map_err(|_| bad("RFS2 footer tag failed"))?;
-        if footer[..8] != blocks(size).to_le_bytes() || footer[8..16] != size.to_le_bytes() {
-            return Err(bad("RFS2 footer counts do not match metadata"));
-        }
+        check_extent(physical, &footer, Some(size))?;
         Ok(Self {
             input,
             context,

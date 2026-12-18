@@ -1,4 +1,7 @@
-use crate::{auth::SessionStore, key_store::Fixture};
+use crate::{
+    auth::SessionStore,
+    key_store::{Fixture, files::Files},
+};
 use axum::{
     Router,
     extract::{Request, State},
@@ -21,7 +24,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -47,6 +50,7 @@ enum Phase {
 struct Lifecycle {
     phase: Phase,
     key: Option<Arc<SecretKey>>,
+    scrub_started: bool,
     bodies: watch::Sender<()>,
     operations: watch::Sender<()>,
 }
@@ -62,6 +66,7 @@ impl Gate {
             lifecycle: Mutex::new(Lifecycle {
                 phase: Phase::Locked,
                 key: None,
+                scrub_started: false,
                 bodies: watch::channel(()).0,
                 operations: watch::channel(()).0,
             }),
@@ -92,6 +97,7 @@ impl Gate {
             Phase::Locked
         };
         state.key = key.map(Arc::new);
+        state.scrub_started = false;
         state.phase == Phase::Unlocked
     }
 
@@ -294,10 +300,91 @@ fn header(bytes: [u8; 4]) -> io::Result<(Op, usize)> {
     Ok((op, count))
 }
 
+struct Scrub {
+    files: Arc<Files>,
+    bytes_per_second: u64,
+}
+
+impl Scrub {
+    fn start(&self, gate: &Arc<Gate>) {
+        if self.bytes_per_second == 0 {
+            return;
+        }
+        let (key, cancel) = {
+            let mut state = gate.lifecycle.lock().unwrap();
+            if state.scrub_started {
+                return;
+            }
+            let Some(key) = state
+                .key
+                .as_ref()
+                .filter(|_| state.phase == Phase::Unlocked)
+            else {
+                return;
+            };
+            let key = key.clone();
+            state.scrub_started = true;
+            (key, state.operations.subscribe())
+        };
+        let files = self.files.clone();
+        let gate = gate.clone();
+        let bytes_per_second = self.bytes_per_second;
+        tokio::spawn(async move {
+            let mut cancel = cancel;
+            let busy = move || gate.lifecycle.lock().unwrap().operations.receiver_count() > 1;
+            let mut idle_since = Instant::now();
+            loop {
+                if busy() {
+                    idle_since = Instant::now();
+                }
+                if idle_since.elapsed() >= Duration::from_secs(2) {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.changed() => {
+                        drop(key);
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+            tokio::task::spawn_blocking(move || {
+                let result = files.scrub(&key, |bytes| {
+                    let duration = Duration::from_secs_f64(bytes as f64 / bytes_per_second as f64);
+                    let mut eligible = Instant::now() + duration;
+                    loop {
+                        if cancel.has_changed().unwrap_or(true) {
+                            return false;
+                        }
+                        if busy() {
+                            eligible = Instant::now() + duration;
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        let delay = eligible.saturating_duration_since(Instant::now());
+                        if delay.is_zero() {
+                            return true;
+                        }
+                        std::thread::sleep(delay.min(Duration::from_millis(20)));
+                    }
+                });
+                if let Err(error) = result {
+                    eprintln!("RFS2 background scrub interrupted: {error}");
+                }
+                // Release the key before acknowledging drain via the watch receiver.
+                drop(key);
+                drop(cancel);
+            });
+        });
+    }
+}
+
 async fn control(
     mut stream: UnixStream,
     gate: Arc<Gate>,
     fixture: Arc<Fixture>,
+    scrub: Arc<Scrub>,
     mut stopping: watch::Receiver<()>,
 ) -> io::Result<()> {
     check_uid(uid(), stream.peer_cred()?.uid())?;
@@ -360,6 +447,7 @@ async fn control(
                     None
                 });
                 if gate.finish_unlock(key) {
+                    scrub.start(&gate);
                     "Unlocked\n"
                 } else {
                     "Unlock refused\n"
@@ -374,12 +462,26 @@ async fn control(
     .await?
 }
 
-async fn serve(data: PathBuf, socket: PathBuf, port: u16, strict: bool) -> Result<()> {
+async fn serve(
+    data: PathBuf,
+    socket: PathBuf,
+    port: u16,
+    strict: bool,
+    scrub_rate: u64,
+) -> Result<()> {
     secure_memory::configure(strict)?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let fixture = Arc::new(Fixture::open(&data)?);
-    fixture.check_key_file()?;
+    let initialized = tokio::task::spawn_blocking(move || {
+        (|| -> Result<_> {
+            let fixture = Fixture::open(&data)?;
+            fixture.check_key_file()?;
+            Files::start(fixture)
+        })()
+        .map_err(|error| error.to_string())
+    })
+    .await?;
+    let (files, fixture) = initialized?;
     let socket = Socket::bind(&socket)?;
     let tcp = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     println!("Locked, experimental HTTP on {}", tcp.local_addr()?);
@@ -387,7 +489,11 @@ async fn serve(data: PathBuf, socket: PathBuf, port: u16, strict: bool) -> Resul
     let mut clients = JoinSet::new();
     let (stop_control, _) = watch::channel(());
     let (shutdown, http_stop) = tokio::sync::oneshot::channel();
-    let files = Arc::new(crate::key_store::files::Files::open(fixture.clone())?);
+    let files = Arc::new(files);
+    let scrub = Arc::new(Scrub {
+        files: files.clone(),
+        bytes_per_second: scrub_rate,
+    });
     let experimental = files_http::routes(gate.clone(), files);
     let app = router(gate.clone()).merge(experimental);
     let mut http = tokio::spawn(
@@ -407,7 +513,7 @@ async fn serve(data: PathBuf, socket: PathBuf, port: u16, strict: bool) -> Resul
             _ = clients.join_next(), if !clients.is_empty() => {}
             accepted = socket.listener.accept(), if clients.len() < 16 => {
                 match accepted {
-                    Ok((stream, _)) => { clients.spawn(control(stream,gate.clone(),fixture.clone(),stop_control.subscribe())); }
+                    Ok((stream, _)) => { clients.spawn(control(stream,gate.clone(),fixture.clone(),scrub.clone(),stop_control.subscribe())); }
                     Err(error) => break Err(error.into()),
                 }
             }
@@ -436,7 +542,7 @@ pub fn handles(command: &str) -> bool {
 }
 
 pub async fn run(command: &str, args: &[String]) -> Result<()> {
-    const USAGE: &str = "serve-rfs2-fixture --data-dir PATH [--socket PATH] [--http-port N] [--allow-degraded-memory]\nstatus|unlock|lock [--socket PATH] [--allow-degraded-memory for unlock]";
+    const USAGE: &str = "serve-rfs2-fixture --data-dir PATH [--socket PATH] [--http-port N] [--scrub-bytes-per-second N] [--allow-degraded-memory]\nstatus|unlock|lock [--socket PATH] [--allow-degraded-memory for unlock]";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!("{USAGE}");
         return Ok(());
@@ -444,6 +550,7 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
     let mut socket = None;
     let mut data = None;
     let mut port = None;
+    let mut scrub_rate = None;
     let mut strict = true;
     let is_server = command == "serve-rfs2-fixture";
     let mut iter = args.iter();
@@ -458,6 +565,9 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
             "--http-port" if is_server && port.is_none() => {
                 port = Some(iter.next().ok_or(USAGE)?.parse()?)
             }
+            "--scrub-bytes-per-second" if is_server && scrub_rate.is_none() => {
+                scrub_rate = Some(iter.next().ok_or(USAGE)?.parse()?);
+            }
             "--allow-degraded-memory" if strict && (is_server || command == "unlock") => {
                 strict = false
             }
@@ -466,7 +576,14 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
     }
     let path = socket.unwrap_or_else(|| PathBuf::from(SOCKET));
     if is_server {
-        return serve(data.ok_or(USAGE)?, path, port.unwrap_or(3000), strict).await;
+        return serve(
+            data.ok_or(USAGE)?,
+            path,
+            port.unwrap_or(3000),
+            strict,
+            scrub_rate.unwrap_or(1_048_576),
+        )
+        .await;
     }
     client(command, &path, strict).await
 }

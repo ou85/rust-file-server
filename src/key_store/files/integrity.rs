@@ -1,0 +1,585 @@
+use super::*;
+use rust_file_server::rfs2_file::{BLOCK, check_partial, check_structure};
+use zeroize::{Zeroize, Zeroizing};
+
+type Table = redb::ReadOnlyTable<&'static str, &'static str>;
+
+#[derive(Default)]
+pub(super) struct Report {
+    published: u64,
+    blocks: u64,
+    journal: u64,
+    recovered: u64,
+    defects: u64,
+    io_errors: u64,
+}
+
+impl Report {
+    fn defect(&mut self, object: &str, reason: impl std::fmt::Display) {
+        self.defects += 1;
+        eprintln!("{object}: {reason}");
+    }
+
+    fn error(&mut self, object: &str, error: &(dyn Error + 'static)) {
+        if let Some(error) = error.downcast_ref::<io::Error>()
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound
+            )
+            && error.raw_os_error() != Some(libc::ELOOP)
+        {
+            self.io_errors += 1;
+            eprintln!("{object}: I/O failure: {error}");
+        } else {
+            self.defect(object, error);
+        }
+    }
+
+    fn summary(&self, mode: &str) -> String {
+        format!(
+            "RFS2 {mode}: published={} authenticated_blocks={} journal={} recovered={} defects={} io_errors={}",
+            self.published, self.blocks, self.journal, self.recovered, self.defects, self.io_errors
+        )
+    }
+
+    fn exit_code(&self) -> u8 {
+        if self.io_errors != 0 {
+            2
+        } else {
+            u8::from(self.defects != 0)
+        }
+    }
+}
+
+pub(super) fn canonical_uuid(text: &str) -> Option<Uuid> {
+    let uuid = Uuid::parse_str(text).ok()?;
+    (uuid.to_string() == text).then_some(uuid)
+}
+
+fn parse_name(name: &str) -> Option<(Uuid, [u8; 32])> {
+    let (id, suffix) = name.split_at_checked(36)?;
+    let file = canonical_uuid(id)?;
+    let revision = hex::decode(suffix.strip_prefix('-')?)
+        .ok()?
+        .try_into()
+        .ok()?;
+    (blob_name(file, &revision) == name).then_some((file, revision))
+}
+
+fn optional_open(path: &Path, open: impl FnOnce(&Path) -> Result<File>) -> Result<Option<File>> {
+    match open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if missing(&*error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn missing(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+struct Scan<'a> {
+    state: State,
+    published: Option<Table>,
+    pending: Option<Table>,
+    retired: Option<Table>,
+    users: Table,
+    blobs: Option<&'a File>,
+    partial: Option<&'a File>,
+}
+
+fn lookup(table: Option<&Table>, key: &str) -> Result<Option<String>> {
+    Ok(match table {
+        Some(table) => table.get(key)?.map(|value| value.value().to_owned()),
+        None => None,
+    })
+}
+
+impl<'a> Scan<'a> {
+    fn new(
+        db: &impl ReadableDatabase,
+        blobs: Option<&'a File>,
+        partial: Option<&'a File>,
+    ) -> Result<Self> {
+        let tx = db.begin_read()?;
+        let table = |definition| match tx.open_table(definition) {
+            Ok(table) => Ok(Some(table)),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        Ok(Self {
+            state: State::load(db)?,
+            published: table(FILES)?,
+            pending: table(PENDING)?,
+            retired: table(RETIRED)?,
+            users: tx.open_table(USERS)?,
+            blobs,
+            partial,
+        })
+    }
+
+    fn identity(&self, file: Uuid, revision: [u8; 32], owner: &str) -> Result<Identity> {
+        let owner_id = canonical_uuid(owner).ok_or("Invalid owner ID")?;
+        let row = self.users.get(owner)?.ok_or("Unknown owner")?;
+        user_record(owner, row.value())?;
+        Ok(Identity {
+            installation: self.state.installation,
+            file: *file.as_bytes(),
+            owner: *owner_id.as_bytes(),
+            revision,
+        })
+    }
+
+    fn scan(&self, root: Option<&SecretKey>, inspect_journal: bool) -> Result<(Report, bool)> {
+        let mut report = Report::default();
+        let mut canonical_keys = true;
+        let mut buffer = Zeroizing::new(Vec::with_capacity(if root.is_some() { BLOCK } else { 0 }));
+        if let Some(root) = root {
+            for row in self.users.iter()? {
+                let (id, value) = row?;
+                let result = (|| -> Result<()> {
+                    canonical_uuid(id.value()).ok_or("Invalid owner ID")?;
+                    let (id, _, envelope) = user_record(id.value(), value.value())?;
+                    open_user(
+                        root,
+                        &self.state.installation,
+                        self.state.generation,
+                        &id,
+                        &envelope,
+                    )?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    report.error(&format!("user {:?}", id.value()), &*error);
+                }
+            }
+        }
+        if let Some(published) = &self.published {
+            for row in published.iter()? {
+                let (id, record) = row?;
+                let Some(file) = canonical_uuid(id.value()) else {
+                    canonical_keys = false;
+                    report.defect(
+                        &format!("file {:?}", id.value()),
+                        "invalid published file ID",
+                    );
+                    continue;
+                };
+                report.published += 1;
+                let mut object = format!("file {file}");
+                let result = (|| -> Result<()> {
+                    let record: Record = serde_json::from_str(record.value())
+                        .map_err(|_| "Invalid published metadata")?;
+                    let name = blob_name(file, &record.revision);
+                    object = name.clone();
+                    let identity = self.identity(file, record.revision, &record.owner)?;
+                    let dir = self.blobs.ok_or("Published blob directory missing")?;
+                    let input = private_file(&proc_path(dir).join(&name), false)?;
+                    self.check(
+                        input,
+                        identity,
+                        Some(record.size),
+                        root,
+                        &mut buffer,
+                        &mut report,
+                    )?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    report.error(&object, &*error);
+                }
+            }
+        }
+        if inspect_journal {
+            for (table, upload) in [(&self.pending, true), (&self.retired, false)] {
+                let Some(table) = table else { continue };
+                for row in table.iter()? {
+                    let (name, owner) = row?;
+                    let (name, owner) = (name.value(), owner.value());
+                    report.journal += 1;
+                    let object = journal_label(name, upload);
+                    let result = (|| -> Result<()> {
+                        let identity =
+                            self.journal_identity(name, owner, upload, canonical_keys)?;
+                        let paths = self.check_journal_paths(name, identity, upload)?;
+                        if let (Some(path), Some(root)) = (paths.blob, root) {
+                            self.check(
+                                private_file(&path, false)?,
+                                identity,
+                                None,
+                                Some(root),
+                                &mut buffer,
+                                &mut report,
+                            )?;
+                        }
+                        eprintln!("{object}: consistent recovery intent");
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        report.error(&object, &*error);
+                    }
+                }
+            }
+        }
+        for (dir, partial) in [(self.blobs, false), (self.partial, true)] {
+            let Some(dir) = dir else { continue };
+            for entry in fs::read_dir(proc_path(dir))? {
+                let entry = entry?;
+                let filename = entry.file_name();
+                let known = if let Some(name) = filename.to_str()
+                    && let Some((file, revision)) = parse_name(name)
+                {
+                    lookup(self.pending.as_ref(), name)?.is_some()
+                        || (!partial
+                            && (lookup(self.retired.as_ref(), name)?.is_some()
+                                || lookup(self.published.as_ref(), &file.to_string())?
+                                    .and_then(|json| serde_json::from_str::<Record>(&json).ok())
+                                    .is_some_and(|record| record.revision == revision)))
+                } else {
+                    false
+                };
+                if !known {
+                    report.defect(
+                        &format!(
+                            "{} entry {filename:?}",
+                            if partial { "partial" } else { "blob" }
+                        ),
+                        "unreferenced or unrecognized entry; retained",
+                    );
+                }
+            }
+        }
+        Ok((report, canonical_keys))
+    }
+
+    fn check(
+        &self,
+        mut input: File,
+        identity: Identity,
+        size: Option<u64>,
+        root: Option<&SecretKey>,
+        buffer: &mut Zeroizing<Vec<u8>>,
+        report: &mut Report,
+    ) -> Result<()> {
+        let Some(root) = root else {
+            check_structure(input, identity, size)?;
+            return Ok(());
+        };
+        let size = match size {
+            Some(size) => size,
+            None => check_structure(&mut input, identity, None)?,
+        };
+        let owner = Uuid::from_bytes(identity.owner).to_string();
+        let (_, _, envelope) = user_record(
+            &owner,
+            self.users
+                .get(owner.as_str())?
+                .ok_or("Unknown owner")?
+                .value(),
+        )?;
+        let user_key = open_user(
+            root,
+            &self.state.installation,
+            self.state.generation,
+            &identity.owner,
+            &envelope,
+        )?;
+        let mut reader = Reader::open(input, identity, size, &user_key)?;
+        drop(user_key);
+        let name = blob_name(Uuid::from_bytes(identity.file), &identity.revision);
+        for index in 0..size.div_ceil(BLOCK as u64) {
+            match reader.read_block(index, buffer) {
+                Ok(()) => {
+                    buffer.as_mut_slice().zeroize();
+                    report.blocks += 1;
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    report.error(&name, &error);
+                }
+                Err(error) => {
+                    report.error(&name, &error);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn journal_identity(
+        &self,
+        name: &str,
+        owner: &str,
+        upload: bool,
+        canonical_keys: bool,
+    ) -> Result<Identity> {
+        let (file, revision) = parse_name(name).ok_or("Invalid journal revision name")?;
+        if !canonical_keys {
+            return Err("Published IDs are inconsistent; journal retained".into());
+        }
+        if let Some(previous) = lookup(self.published.as_ref(), &file.to_string())? {
+            let previous: Record =
+                serde_json::from_str(&previous).map_err(|_| "Invalid published metadata")?;
+            if previous.revision == revision || previous.owner != owner {
+                return Err("Journal conflicts with published revision or owner".into());
+            }
+        }
+        let other = if upload { &self.retired } else { &self.pending };
+        if lookup(other.as_ref(), name)?.is_some() {
+            return Err("Revision appears in both operation journals".into());
+        }
+        self.identity(file, revision, owner)
+    }
+
+    fn check_journal_paths(&self, name: &str, identity: Identity, upload: bool) -> Result<Paths> {
+        fn candidate(dir: Option<&File>, name: &str) -> Result<Option<(PathBuf, File)>> {
+            let Some(dir) = dir else { return Ok(None) };
+            let path = proc_path(dir).join(name);
+            Ok(optional_open(&path, |path| private_file(path, false))?.map(|file| (path, file)))
+        }
+        let blob = candidate(self.blobs, name)?;
+        let partial = candidate(self.partial, name)?;
+        if partial.is_some() && (!upload || blob.is_some()) {
+            return Err("Journal conflicts with an unexpected partial file".into());
+        }
+        let blob = blob
+            .map(|(path, file)| {
+                check_structure(file, identity, None)?;
+                Ok::<_, io::Error>(path)
+            })
+            .transpose()?;
+        let partial = partial
+            .map(|(path, file)| {
+                check_partial(file, identity)?;
+                Ok::<_, io::Error>(path)
+            })
+            .transpose()?;
+        Ok(Paths { blob, partial })
+    }
+}
+
+fn journal_label(name: &str, upload: bool) -> String {
+    format!("{} {name:?}", if upload { "upload" } else { "tombstone" })
+}
+
+struct Paths {
+    blob: Option<PathBuf>,
+    partial: Option<PathBuf>,
+}
+
+impl Files {
+    fn remove(
+        &self,
+        paths: Paths,
+        definition: TableDefinition<&str, &str>,
+        name: &str,
+        checkpoint: impl Fn(&str) -> io::Result<()>,
+    ) -> Result<()> {
+        for path in [paths.blob, paths.partial].into_iter().flatten() {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        checkpoint("unlink")?;
+        // Sync even when both names were absent. Absence may follow a previous
+        // interrupted attempt whose directory updates were never synced.
+        self.blobs.sync_all()?;
+        checkpoint("blob-sync")?;
+        self.partial.sync_all()?;
+        checkpoint("partial-sync")?;
+        let mut tx = self.fixture.db.begin_write()?;
+        tx.set_durability(Durability::Immediate)?;
+        tx.open_table(definition)?.remove(name)?;
+        checkpoint("pre-commit")?;
+        tx.commit()?;
+        checkpoint("post-commit")?;
+        Ok(())
+    }
+    pub fn start(fixture: Fixture) -> Result<(Self, Arc<Fixture>)> {
+        // The caller transfers the sole Fixture, and HTTP admission has yet to
+        // start. flock and Redb exclude every other process.
+        let fixture = Arc::new(fixture);
+        let mut files = Self::open(fixture.clone())?;
+        eprintln!(
+            "{}",
+            files
+                .reconcile(|_| Ok(()))?
+                .summary("startup structural scan")
+        );
+        Ok((files, fixture))
+    }
+
+    pub(super) fn reconcile(
+        &mut self,
+        checkpoint: impl Fn(&str) -> io::Result<()>,
+    ) -> Result<Report> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let (mut report, canonical_keys) =
+            Scan::new(&self.fixture.db, Some(&self.blobs), Some(&self.partial))?
+                .scan(None, false)?;
+        for (definition, upload) in [(PENDING, true), (RETIRED, false)] {
+            let mut cursor: Option<String> = None;
+            loop {
+                let batch = {
+                    let tx = self.fixture.db.begin_read()?;
+                    let table = tx.open_table(definition)?;
+                    let after = cursor.as_deref().map_or(Unbounded, Excluded);
+                    table
+                        .range::<&str>((after, Unbounded))?
+                        .take(64)
+                        .map(|row| {
+                            row.map(|(key, val)| (key.value().to_owned(), val.value().to_owned()))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                cursor = batch.last().map(|(name, _)| name.clone());
+                if cursor.is_none() {
+                    break;
+                }
+                for (name, owner) in batch {
+                    report.journal += 1;
+                    let result = (|| -> Result<()> {
+                        let scan =
+                            Scan::new(&self.fixture.db, Some(&self.blobs), Some(&self.partial))?;
+                        let identity =
+                            scan.journal_identity(&name, &owner, upload, canonical_keys)?;
+                        let paths = scan.check_journal_paths(&name, identity, upload)?;
+                        drop(scan);
+                        self.remove(paths, definition, &name, &checkpoint)
+                    })();
+                    match result {
+                        Ok(()) => report.recovered += 1,
+                        Err(error) => report.error(&journal_label(&name, upload), &*error),
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub(super) fn finish_delete(
+        &self,
+        name: &str,
+        owner: &str,
+        checkpoint: impl Fn(&str) -> io::Result<()>,
+    ) -> Result<()> {
+        let scan = Scan::new(&self.fixture.db, Some(&self.blobs), Some(&self.partial))?;
+        let identity = scan.journal_identity(name, owner, false, true)?;
+        let paths = scan.check_journal_paths(name, identity, false)?;
+        drop(scan);
+        self.remove(paths, RETIRED, name, checkpoint)
+    }
+}
+
+impl Files {
+    pub fn scrub(&self, key: &SecretKey, mut wait: impl FnMut(u64) -> bool) -> Result<()> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut after: Option<String> = None;
+        let mut buffer = Zeroizing::new(Vec::with_capacity(BLOCK));
+        let mut report = Report::default();
+        while wait(128) {
+            let next = {
+                let tx = self.fixture.db.begin_read()?;
+                let table = tx.open_table(FILES)?;
+                let bound = after.as_deref().map_or(Unbounded, Excluded);
+                table
+                    .range::<&str>((bound, Unbounded))?
+                    .next()
+                    .transpose()?
+                    .map(|(id, row)| (id.value().to_owned(), row.value().to_owned()))
+            };
+            let Some((id, row)) = next else {
+                eprintln!("{}", report.summary("background scrub"));
+                return Ok(());
+            };
+            let mut name = format!("file {id:?}");
+            let result = (|| -> Result<bool> {
+                let file = canonical_uuid(&id).ok_or("Invalid published file ID")?;
+                let record: Record =
+                    serde_json::from_str(&row).map_err(|_| "Invalid published metadata")?;
+                name = blob_name(file, &record.revision);
+                let mut reader = self.open_revision(key, file, &record)?;
+                for index in 0..record.size.div_ceil(BLOCK as u64) {
+                    let bytes = (record.size - index * BLOCK as u64).min(BLOCK as u64) + 16;
+                    if !wait(bytes) {
+                        return Ok(false);
+                    }
+                    reader.read_block(index, &mut buffer)?;
+                    buffer.as_mut_slice().zeroize();
+                    report.blocks += 1;
+                }
+                Ok(true)
+            })();
+            // Suppress findings about revisions deleted or replaced during scrub.
+            let tx = self.fixture.db.begin_read()?;
+            let table = tx.open_table(FILES)?;
+            if table
+                .get(id.as_str())?
+                .is_some_and(|current| current.value() == row)
+            {
+                match result {
+                    Ok(true) => report.published += 1,
+                    Ok(false) => return Ok(()),
+                    Err(error) => report.error(&name, &*error),
+                }
+            }
+            after = Some(id);
+        }
+        Ok(())
+    }
+}
+
+pub struct OfflineStore {
+    db: redb::ReadOnlyDatabase,
+    dir: File,
+    _lock: File,
+}
+
+impl OfflineStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (dir, lock) = lock_fixture(path)?;
+        let database = private_file(&proc_path(&dir).join(DB_FILE), false)?;
+        let db =
+            redb::ReadOnlyDatabase::open(proc_path(&database)).map_err(|error| match error {
+                redb::DatabaseError::RepairAborted => {
+                    "Redb requires recovery before read-only verification".into()
+                }
+                error => Box::<dyn Error>::from(error),
+            })?;
+        State::load(&db)?;
+        Ok(Self {
+            db,
+            dir,
+            _lock: lock,
+        })
+    }
+
+    pub fn unlock(&self, password: &[u8]) -> Result<Keyring> {
+        let state = State::load(&self.db)?;
+        let key_file = private_file(&proc_path(&self.dir).join(KEY_FILE), false)?;
+        let ring = Keyring::open(&read_envelope(&key_file)?, password)?;
+        if state.installation != ring.installation {
+            return Err("Installation ID mismatch".into());
+        }
+        ring.key(state.generation)?;
+        Ok(ring)
+    }
+
+    pub fn verify(&self, ring: &Keyring) -> Result<u8> {
+        let state = State::load(&self.db)?;
+        let key = ring.key(state.generation)?;
+        let dir = proc_path(&self.dir);
+        let blobs = optional_open(&dir.join(BLOBS_DIR), private_directory)?;
+        let partial = optional_open(&dir.join(PARTIAL_DIR), private_directory)?;
+        let (report, _) =
+            Scan::new(&self.db, blobs.as_ref(), partial.as_ref())?.scan(Some(key), true)?;
+        println!("{}", report.summary("full verification"));
+        Ok(report.exit_code())
+    }
+}
+
+#[cfg(test)]
+mod tests;

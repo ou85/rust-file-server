@@ -154,6 +154,7 @@ pub fn usage() -> String {
          init               create the first administrator account\n\
          list-users [--data-dir PATH]  list local accounts\n\
          reset-password USERNAME [--data-dir PATH]  reset an account password offline\n\n\
+         verify --full [--data-dir PATH]  verify RFS2 storage offline\n\
          argon2-bench [--repeats N]  measure synthetic Argon2id profiles\n\
          key-fixture-init | verify-master-password | change-master-password | rotate-rfs-key\n\
          serve-rfs2-fixture | status | unlock | lock  experimental RFS2 control\n\

@@ -30,10 +30,9 @@ async fn ranges_parallel_transfers_and_lock_invalidate_fixture_sessions() {
     let master = b"RFS2 test master password";
     let hash = crate::auth::hash_password("fixture-http-password").unwrap();
     crate::key_store::init_fixture(&data, master, Profile::STANDARD, Some(&hash)).unwrap();
-    let fixture = Arc::new(Fixture::open(&data).unwrap());
+    let (files, fixture) = Files::start(Fixture::open(&data).unwrap()).unwrap();
     let gate = Arc::new(Gate::new());
-    let files = Arc::new(Files::open(fixture.clone()).unwrap());
-    let app = router(gate.clone()).merge(routes(gate.clone(), files));
+    let app = router(gate.clone()).merge(routes(gate.clone(), Arc::new(files)));
     let path = format!("/experimental/files/{}", Uuid::new_v4());
     assert_eq!(
         request(app.clone(), "PUT", &path, "", None, Body::empty())
@@ -137,6 +136,28 @@ async fn ranges_parallel_transfers_and_lock_invalidate_fixture_sessions() {
         res.headers()[header::CONTENT_RANGE],
         format!("bytes */{}", input.len())
     );
+    // Deletion hides the current revision while an already open download
+    // continues reading its immutable descriptor.
+    let remove = paths.last().unwrap();
+    let reading = request(app.clone(), "GET", remove, &cookie, None, Body::empty()).await;
+    assert_eq!(reading.status(), StatusCode::OK);
+    assert_eq!(
+        request(app.clone(), "DELETE", remove, &cookie, None, Body::empty())
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(app.clone(), "GET", remove, &cookie, None, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        to_bytes(reading.into_body(), input.len()).await.unwrap(),
+        input
+    );
+
     // Abandon a body that has not been polled, then hold another one across lock.
     drop(request(app.clone(), "GET", &paths[0], &cookie, None, Body::empty()).await);
     let slow = request(app.clone(), "GET", &paths[1], &cookie, None, Body::empty()).await;
