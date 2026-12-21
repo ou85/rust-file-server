@@ -12,7 +12,7 @@ mod admin;
 )]
 mod error;
 #[allow(dead_code, reason = "Reusable GUI rendering and input validation")]
-mod gui;
+pub(crate) mod gui;
 
 pub(crate) fn guess_mime(filename: &str) -> String {
     mime_guess::from_path(filename)

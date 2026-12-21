@@ -17,7 +17,23 @@ struct Record {
     owner: String,
     revision: [u8; 32],
     size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<FileDetails>,
 }
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct FileDetails {
+    pub filename: String,
+    pub folder_id: String,
+    pub created_at: u64,
+    pub modified_at: u64,
+}
+
+pub type BrowseResult = (
+    crate::domain::FolderMetadata,
+    Vec<crate::domain::FolderMetadata>,
+    Vec<serde_json::Value>,
+);
 
 pub struct Files {
     fixture: Arc<Fixture>,
@@ -34,9 +50,339 @@ pub struct Upload {
     revision: [u8; 32],
     previous: Option<String>,
     writer: Writer<File>,
+    metadata: Option<FileDetails>,
+}
+
+fn validate_details(
+    tx: &WriteTransaction,
+    files: &redb::Table<&str, &str>,
+    id: &str,
+    owner: &str,
+    details: &FileDetails,
+) -> Result<()> {
+    if details.filename.is_empty()
+        || details.filename.len() > 255
+        || details.filename == "."
+        || details.filename == ".."
+        || details
+            .filename
+            .chars()
+            .any(|c| c.is_control() || c == '/' || c == '\\')
+        || details.modified_at < details.created_at
+    {
+        return Err("Invalid file metadata".into());
+    }
+    let folders = tx.open_table(crate::metadata::FOLDERS)?;
+    let mut next = details.folder_id.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        if !seen.insert(next.clone()) {
+            return Err("Folder cycle".into());
+        }
+        let row = folders.get(next.as_str())?.ok_or("Folder missing")?;
+        let folder: crate::domain::FolderMetadata = serde_json::from_str(row.value())?;
+        if folder.id != next || folder.owner_id != owner {
+            return Err("Invalid folder owner".into());
+        }
+        match folder.parent_id {
+            Some(parent) => next = parent,
+            None if next == crate::metadata::root_folder_id(owner) => break,
+            None => return Err("Invalid folder root".into()),
+        }
+    }
+    for row in files.iter()? {
+        let (key, value) = row?;
+        if key.value() == id {
+            continue;
+        }
+        let record: Record = serde_json::from_str(value.value())?;
+        if record.owner == owner
+            && record.metadata.as_ref().is_some_and(|other| {
+                other.folder_id == details.folder_id && other.filename == details.filename
+            })
+        {
+            return Err("File name already exists".into());
+        }
+    }
+    Ok(())
 }
 
 impl Files {
+    pub fn edit_files(
+        &self,
+        owner: &str,
+        ids: &[Uuid],
+        folder: Option<&str>,
+        filename: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.fixture.db.begin_write()?;
+        {
+            let mut files = tx.open_table(FILES)?;
+            for id in ids {
+                let id = id.to_string();
+                let mut record: Record = {
+                    let row = files.get(id.as_str())?.ok_or("File missing")?;
+                    serde_json::from_str(row.value())?
+                };
+                if record.owner != owner {
+                    return Err("File missing".into());
+                }
+                let now = crate::metadata::now_secs();
+                let mut details = record.metadata.take().unwrap_or_else(|| FileDetails {
+                    filename: id.clone(),
+                    folder_id: crate::metadata::root_folder_id(owner),
+                    created_at: 0,
+                    modified_at: now,
+                });
+                if let Some(folder) = folder {
+                    details.folder_id = folder.to_owned();
+                }
+                if let Some(filename) = filename {
+                    details.filename = filename.to_owned();
+                }
+                details.modified_at = now.max(details.modified_at);
+                validate_details(&tx, &files, &id, owner, &details)?;
+                record.metadata = Some(details);
+                files.insert(id.as_str(), serde_json::to_string(&record)?.as_str())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn storage_usage(&self) -> io::Result<(u64, u64, u64)> {
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::fstatvfs(self.blobs.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stats = unsafe { stats.assume_init() };
+        Ok((
+            stats.f_blocks.saturating_mul(stats.f_frsize),
+            stats
+                .f_blocks
+                .saturating_sub(stats.f_bfree)
+                .saturating_mul(stats.f_frsize),
+            stats.f_bavail.saturating_mul(stats.f_frsize),
+        ))
+    }
+
+    pub fn accounts(&self) -> crate::metadata::MetadataStore<'_> {
+        self.fixture.accounts()
+    }
+    pub fn browse(&self, owner: &str, folder_id: Option<&str>) -> Result<Option<BrowseResult>> {
+        let tx = self.fixture.db.begin_read()?;
+        let folders = tx.open_table(crate::metadata::FOLDERS)?;
+        let id = folder_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::metadata::root_folder_id(owner));
+        let Some(row) = folders.get(id.as_str())? else {
+            return Ok(None);
+        };
+        let current: crate::domain::FolderMetadata = serde_json::from_str(row.value())?;
+        if current.id != id || current.owner_id != owner {
+            return Ok(None);
+        }
+        let mut next = current.clone();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if next.owner_id != owner || !seen.insert(next.id.clone()) {
+                return Ok(None);
+            }
+            match &next.parent_id {
+                Some(parent) => {
+                    let Some(row) = folders.get(parent.as_str())? else {
+                        return Ok(None);
+                    };
+                    let node: crate::domain::FolderMetadata = serde_json::from_str(row.value())?;
+                    if node.id != *parent {
+                        return Ok(None);
+                    }
+                    next = node;
+                }
+                None if next.id == crate::metadata::root_folder_id(owner) => break,
+                None => return Ok(None),
+            }
+        }
+        let mut children = Vec::new();
+        for row in folders.iter()? {
+            let (key, row) = row?;
+            let child: crate::domain::FolderMetadata = serde_json::from_str(row.value())?;
+            if child.owner_id == owner
+                && child.parent_id.as_deref() == Some(id.as_str())
+                && child.id == key.value()
+            {
+                children.push(child);
+            }
+        }
+        children.sort_by_cached_key(|folder| (folder.name.to_lowercase(), folder.id.clone()));
+        let mut entries = Vec::new();
+        for row in tx.open_table(FILES)?.iter()? {
+            let (key, row) = row?;
+            let record: Record = serde_json::from_str(row.value())?;
+            if record.owner != owner {
+                continue;
+            }
+            let root = crate::metadata::root_folder_id(owner);
+            let details = record.metadata.unwrap_or_else(|| FileDetails {
+                filename: key.value().to_owned(),
+                folder_id: root,
+                created_at: 0,
+                modified_at: 0,
+            });
+            if details.folder_id == id {
+                entries.push(serde_json::json!({"id":key.value(), "filename":details.filename, "size":record.size, "created_at":details.created_at, "modified_at":details.modified_at, "owner_id":owner, "folder_id":id}));
+            }
+        }
+        Ok(Some((current, children, entries)))
+    }
+    pub fn delete_tree(&self, owner: &str, id: &str, cancelled: impl Fn() -> bool) -> Result<bool> {
+        let mut tx = self.fixture.db.begin_write()?;
+        tx.set_durability(Durability::Immediate)?;
+        let mut retired = Vec::new();
+        {
+            let mut folders = tx.open_table(crate::metadata::FOLDERS)?;
+            let folder: crate::domain::FolderMetadata = match folders.get(id)? {
+                Some(row) => serde_json::from_str(row.value())?,
+                None => return Ok(false),
+            };
+            if folder.owner_id != owner || folder.id != id {
+                return Ok(false);
+            }
+            if folder.parent_id.is_none() || id == crate::metadata::root_folder_id(owner) {
+                return Err("Root folder cannot be deleted".into());
+            }
+            let mut children =
+                std::collections::HashMap::<String, Vec<crate::domain::FolderMetadata>>::new();
+            for row in folders.iter()? {
+                let (key, row) = row?;
+                let child: crate::domain::FolderMetadata = serde_json::from_str(row.value())?;
+                if child.id != key.value() {
+                    return Err("Invalid folder identity".into());
+                }
+                if let Some(parent) = &child.parent_id {
+                    children.entry(parent.clone()).or_default().push(child);
+                }
+            }
+            let mut subtree = std::collections::HashSet::new();
+            let mut next = vec![folder];
+            while let Some(node) = next.pop() {
+                if node.owner_id != owner || !subtree.insert(node.id.clone()) {
+                    return Err("Invalid folder tree".into());
+                }
+                next.extend(children.remove(&node.id).unwrap_or_default());
+            }
+            let mut files = tx.open_table(FILES)?;
+            for row in files.iter()? {
+                let (key, row) = row?;
+                let record: Record = serde_json::from_str(row.value())?;
+                if record
+                    .metadata
+                    .is_some_and(|metadata| subtree.contains(&metadata.folder_id))
+                {
+                    if record.owner != owner {
+                        return Err("Invalid file owner".into());
+                    }
+                    let name = blob_name(Uuid::parse_str(key.value())?, &record.revision);
+                    retired.push((key.value().to_owned(), name));
+                }
+            }
+            let pending = tx.open_table(PENDING)?;
+            let mut journal = tx.open_table(RETIRED)?;
+            for (id, name) in &retired {
+                if pending.get(name.as_str())?.is_some()
+                    || journal.insert(name.as_str(), owner)?.is_some()
+                {
+                    return Err("Deletion conflicts with an existing journal record".into());
+                }
+                files.remove(id.as_str())?;
+            }
+            for id in subtree {
+                folders.remove(id.as_str())?;
+            }
+        }
+        if cancelled() {
+            return Err("Deletion cancelled".into());
+        }
+        tx.commit()?;
+        for (_, name) in retired {
+            self.finish_delete(&name, owner, |_| Ok(()))?;
+        }
+        Ok(true)
+    }
+    #[allow(dead_code)]
+    pub fn delete_empty_folder(&self, owner: &str, id: &str) -> Result<bool> {
+        let tx = self.fixture.db.begin_write()?;
+        {
+            let mut folders = tx.open_table(crate::metadata::FOLDERS)?;
+            let folder: crate::domain::FolderMetadata = match folders.get(id)? {
+                Some(row) => serde_json::from_str(row.value())?,
+                None => return Ok(false),
+            };
+            if folder.id != id || folder.owner_id != owner {
+                return Ok(false);
+            }
+            if folder.parent_id.is_none() || id == crate::metadata::root_folder_id(owner) {
+                return Err("Root folder cannot be deleted".into());
+            }
+            for row in folders.iter()? {
+                let (_, row) = row?;
+                let child: crate::domain::FolderMetadata = serde_json::from_str(row.value())?;
+                if child.parent_id.as_deref() == Some(id) {
+                    return Err("Folder is not empty".into());
+                }
+            }
+            for row in tx.open_table(FILES)?.iter()? {
+                let (_, row) = row?;
+                let file: Record = serde_json::from_str(row.value())?;
+                if file
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.folder_id == id)
+                {
+                    return Err("Folder is not empty".into());
+                }
+            }
+            folders.remove(id)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+    #[allow(dead_code)]
+    pub fn file_details(&self, owner: &str, id: Uuid) -> Result<Option<FileDetails>> {
+        let tx = self.fixture.db.begin_read()?;
+        let files = tx.open_table(FILES)?;
+        let id = id.to_string();
+        let Some(row) = files.get(id.as_str())? else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_str(row.value())?;
+        Ok((record.owner == owner).then_some(record.metadata).flatten())
+    }
+    #[allow(dead_code)]
+    pub fn update_details(&self, owner: &str, id: Uuid, details: FileDetails) -> Result<()> {
+        let tx = self.fixture.db.begin_write()?;
+        {
+            let mut files = tx.open_table(FILES)?;
+            let id = id.to_string();
+            let mut record: Record = {
+                let row = files.get(id.as_str())?.ok_or("File missing")?;
+                serde_json::from_str(row.value())?
+            };
+            if record.owner != owner {
+                return Err("File missing".into());
+            }
+            if let Some(old) = &record.metadata
+                && old.created_at != details.created_at
+            {
+                return Err("Creation time cannot change".into());
+            }
+            validate_details(&tx, &files, &id, owner, &details)?;
+            record.metadata = Some(details);
+            files.insert(id.as_str(), serde_json::to_string(&record)?.as_str())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     fn open_store(fixture: Arc<Fixture>, experimental: bool) -> Result<Self> {
         let production = State::load(&fixture.db)?.production;
         if experimental && production {
@@ -101,13 +447,40 @@ impl Files {
             if user.username == username
                 && user.active
                 && !user.deletion_pending
-                && !user.password_change_required
                 && (self.production || user.role == crate::domain::UserRole::User)
             {
                 return Ok(crate::auth::verify_password(password, &user).then_some(user));
             }
         }
         Ok(None)
+    }
+
+    pub fn change_password(
+        &self,
+        id: &str,
+        expected_version: u64,
+        hash: &str,
+    ) -> Result<UserAccount> {
+        let tx = self.fixture.db.begin_write()?;
+        let updated = {
+            let mut users = tx.open_table(USERS)?;
+            let value = users.get(id)?.ok_or("Account missing")?;
+            let mut user: UserAccount = serde_json::from_str(value.value())?;
+            drop(value);
+            if !user.active || user.deletion_pending || user.auth_version != expected_version {
+                return Err("Account changed".into());
+            }
+            user.password_hash = hash.to_owned();
+            user.password_change_required = false;
+            user.auth_version = user
+                .auth_version
+                .checked_add(1)
+                .ok_or("Session version exhausted")?;
+            users.insert(id, serde_json::to_string(&user)?.as_str())?;
+            user
+        };
+        tx.commit()?;
+        Ok(updated)
     }
 
     fn context(
@@ -192,6 +565,7 @@ impl Files {
             revision,
             previous,
             writer,
+            metadata: None,
         })
     }
 
@@ -291,6 +665,10 @@ fn blob_name(file: Uuid, revision: &[u8; 32]) -> String {
 }
 
 impl Upload {
+    #[allow(dead_code)]
+    pub fn set_details(&mut self, details: FileDetails) {
+        self.metadata = Some(details);
+    }
     pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.writer.push(bytes)
     }
@@ -337,10 +715,29 @@ impl Upload {
             {
                 return Err("Upload reservation changed".into());
             }
+            let previous_record: Option<Record> = self
+                .previous
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            let metadata = self
+                .metadata
+                .or_else(|| previous_record.as_ref().and_then(|r| r.metadata.clone()));
+            if let Some(details) = &metadata {
+                if previous_record
+                    .as_ref()
+                    .and_then(|r| r.metadata.as_ref())
+                    .is_some_and(|old| old.created_at != details.created_at)
+                {
+                    return Err("Creation time cannot change".into());
+                }
+                validate_details(&tx, &files, &self.file, &self.owner, details)?;
+            }
             let record = serde_json::to_string(&Record {
                 owner: self.owner.clone(),
                 revision: self.revision,
                 size,
+                metadata,
             })?;
             files.insert(self.file.as_str(), record.as_str())?;
             tx.open_table(PENDING)?.remove(self.name.as_str())?;

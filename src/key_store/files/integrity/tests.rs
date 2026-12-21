@@ -189,6 +189,7 @@ fn recovery_retains_unknown_corrupt_and_conflicting_objects() {
                 owner: owner.clone(),
                 revision: parse_name(&size_name).unwrap().1,
                 size: 1,
+                metadata: None,
             })
             .unwrap()
             .as_str(),

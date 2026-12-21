@@ -3,6 +3,255 @@ use axum::body::to_bytes;
 use rust_file_server::rfs2_keys::Profile;
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn production_browser_lists_owned_metadata_and_respects_lock() {
+    use crate::domain::UserRole;
+    use crate::key_store::files::FileDetails;
+    let data = std::env::temp_dir().join(format!("rfs2-browse-{}", Uuid::new_v4()));
+    let master = b"synthetic browser master password";
+    let hash = crate::auth::hash_password("synthetic-browser-password").unwrap();
+    crate::key_store::init_fixture(&data, master, Profile::STANDARD, Some(&hash)).unwrap();
+    let fixture = Fixture::open(&data).unwrap();
+    let owner =
+        fixture.add_login_test_account(master, "browser-owner", &hash, UserRole::User, true);
+    let other =
+        fixture.add_login_test_account(master, "browser-other", &hash, UserRole::User, true);
+    let child = fixture
+        .accounts()
+        .create_folder(&owner.id, None, "Documents")
+        .unwrap();
+    let other_root = crate::metadata::root_folder_id(&other.id);
+    let (files, fixture) = Files::start(fixture, true).unwrap();
+    let files = Arc::new(files);
+    let key = fixture.unlock_key(master).unwrap();
+    for (name, size) in [("zeta.txt", 1), ("alpha.txt", 2)] {
+        let mut upload = files.begin_upload(&key, &owner.id, Uuid::new_v4()).unwrap();
+        upload.set_details(FileDetails {
+            filename: name.into(),
+            folder_id: child.id.clone(),
+            created_at: 1,
+            modified_at: 2,
+        });
+        upload.push(&vec![b'x'; size]).unwrap();
+        upload.finish(|| false).unwrap();
+    }
+    let unnamed = Uuid::new_v4();
+    files
+        .begin_upload(&key, &owner.id, unnamed)
+        .unwrap()
+        .finish(|| false)
+        .unwrap();
+    let gate = Arc::new(Gate::new());
+    let app = runtime_router(gate.clone(), false).merge(file_routes(gate.clone(), files, false));
+    assert_eq!(
+        request(app.clone(), "GET", "/files", "", None, Body::empty())
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(gate.begin_unlock());
+    assert!(gate.finish_unlock(Some(key)));
+    assert_eq!(
+        request(app.clone(), "GET", "/files", "", None, Body::empty())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let login = request(
+        app.clone(),
+        "POST",
+        "/login",
+        "",
+        None,
+        Body::from(r#"{"username":"browser-owner","password":"synthetic-browser-password"}"#),
+    )
+    .await;
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let page = request(app.clone(), "GET", "/", &cookie, None, Body::empty()).await;
+    assert!(
+        std::str::from_utf8(&to_bytes(page.into_body(), 200_000).await.unwrap())
+            .unwrap()
+            .contains("folderBreadcrumbs")
+    );
+    let root = request(app.clone(), "GET", "/folders", &cookie, None, Body::empty()).await;
+    let json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(root.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(json["folders"][0]["id"], child.id);
+    let response = request(
+        app.clone(),
+        "GET",
+        &format!("/files?folder_id={}&sort=name-asc", child.id),
+        &cookie,
+        None,
+        Body::empty(),
+    )
+    .await;
+    let json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(json["total"], 2);
+    assert_eq!(json["files"][0]["filename"], "alpha.txt");
+    assert_eq!(json["files"][1]["filename"], "zeta.txt");
+    assert_eq!(
+        request(
+            app.clone(),
+            "GET",
+            &format!("/folders?parent_id={other_root}"),
+            &cookie,
+            None,
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let files_at_root = request(app.clone(), "GET", "/files", &cookie, None, Body::empty()).await;
+    let root_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(files_at_root.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(root_json["files"][0]["filename"], unnamed.to_string());
+    let stalled = stream::once(async move {
+        let _ = started.send(());
+        Ok::<_, io::Error>(Bytes::from_static(b"--cancel-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"cancel.mp4\"\r\n\r\nunfinished"))
+    }).chain(stream::pending());
+    let upload_request = Request::post(format!("/files/upload?folder_id={}", child.id))
+        .header(header::COOKIE, &cookie)
+        .header(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=cancel-boundary",
+        )
+        .header("X-Upload-Id", "cancel-test")
+        .body(Body::from_stream(stalled))
+        .unwrap();
+    let pending = tokio::spawn(app.clone().oneshot(upload_request));
+    ready.await.unwrap();
+    let cancelled = request(
+        app.clone(),
+        "POST",
+        "/uploads/cancel-test/cancel",
+        &cookie,
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        &to_bytes(cancelled.into_body(), 64).await.unwrap()[..],
+        br#"{"cancelled":true}"#
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let upload = |name: &'static str| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        let path = format!("/files/upload?folder_id={}&relative_path={name}", child.id);
+        async move {
+            let body = "--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"sample.mp4\"\r\n\r\n0123456789\r\n--test-boundary--\r\n";
+            let request = Request::post(path)
+                .header(header::COOKIE, cookie)
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=test-boundary",
+                )
+                .header("X-Upload-Id", name)
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let json: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            json["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let (one, two) = tokio::join!(upload("one.mp4"), upload("two.mp4"));
+    let renamed = Request::put(format!("/files/{one}/rename"))
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"renamed.mp4"}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(renamed).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let moved = Request::post("/files/move")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"ids":[unnamed.to_string()],"folder_id":child.id}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(moved).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let get_range = |id: String| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            let response = request(
+                app,
+                "GET",
+                &format!("/files/{id}/stream"),
+                &cookie,
+                Some("bytes=2-4"),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                &to_bytes(response.into_body(), 4096).await.unwrap()[..],
+                b"234"
+            );
+        }
+    };
+    tokio::join!(get_range(one.clone()), get_range(two));
+    let deleted = request(
+        app.clone(),
+        "DELETE",
+        &format!("/folders/{}?recursive=true", child.id),
+        &cookie,
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        request(
+            app.clone(),
+            "GET",
+            &format!("/files/{one}/download"),
+            &cookie,
+            None,
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(gate.close(false).await.unwrap());
+    assert_eq!(
+        request(app.clone(), "GET", "/folders", &cookie, None, Body::empty())
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(app);
+    drop(fixture);
+    fs::remove_dir_all(data).unwrap();
+}
+
 async fn request(
     app: Router,
     method: &str,
@@ -18,7 +267,7 @@ async fn request(
     if let Some(range) = range {
         request = request.header(header::RANGE, range);
     }
-    if matches!(path, "/experimental/login" | "/login") {
+    if matches!(path, "/experimental/login" | "/login" | "/change-password") {
         request = request.header(header::CONTENT_TYPE, "application/json");
     }
     app.oneshot(request.body(body).unwrap()).await.unwrap()
@@ -217,6 +466,13 @@ async fn production_runtime_keeps_fixture_routes_unreachable() {
         status(&app, "POST", "/login").await,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let locked = request(app.clone(), "GET", "/", "", None, Body::empty()).await;
+    assert_eq!(locked.status(), StatusCode::OK);
+    assert!(
+        std::str::from_utf8(&to_bytes(locked.into_body(), 2048).await.unwrap())
+            .unwrap()
+            .contains("Storage is Locked")
+    );
     assert_eq!(
         status(&app, "GET", "/experimental/probe").await,
         StatusCode::NOT_FOUND
@@ -365,7 +621,6 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
         ("synthetic-active", "incorrect"),
         ("missing-user", password),
         ("disabled-user", password),
-        ("change-required", password),
         ("pending-user", password),
         ("admin-user", password),
     ] {
@@ -389,6 +644,62 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
     let other_login = login(&app, "second-user", password).await;
     let owner = cookie(&owner_login);
     let other = cookie(&other_login);
+
+    let forced = login(&app, "change-required", password).await;
+    let forced_cookie = cookie(&forced);
+    assert_eq!(
+        request(
+            app.clone(),
+            "GET",
+            "/files/not-a-uuid",
+            forced_cookie,
+            None,
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            app.clone(),
+            "GET",
+            "/change-password",
+            forced_cookie,
+            None,
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let changed = request(
+        app.clone(),
+        "POST",
+        "/change-password",
+        forced_cookie,
+        None,
+        Body::from(r#"{"password":"replacement-password","confirmation":"replacement-password"}"#),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::NO_CONTENT);
+    let refreshed = cookie(&changed);
+    assert_eq!(
+        request(app.clone(), "GET", "/", refreshed, None, Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        login(&app, "change-required", password).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        login(&app, "change-required", "replacement-password")
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
     let path = format!("/files/{}", Uuid::new_v4());
     let content = "private RFS2 bytes";
     assert_eq!(

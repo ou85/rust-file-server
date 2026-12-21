@@ -3,7 +3,7 @@ use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Tab
 
 const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
 const USERNAMES: TableDefinition<&str, &str> = TableDefinition::new("usernames");
-const FOLDERS: TableDefinition<&str, &str> = TableDefinition::new("folders");
+pub(crate) const FOLDERS: TableDefinition<&str, &str> = TableDefinition::new("folders");
 
 pub struct MetadataStore<'a> {
     db: &'a Database,
@@ -364,7 +364,7 @@ pub fn root_folder_id(owner_id: &str) -> String {
     format!("root-{owner_id}")
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())

@@ -55,6 +55,7 @@ pub struct Session {
     pub role: UserRole,
     #[allow(dead_code, reason = "Retained for versioned session checks")]
     pub auth_version: u64,
+    pub password_change_required: bool,
 }
 
 pub struct SessionStore {
@@ -88,6 +89,7 @@ impl SessionStore {
                 user_id: account.id.clone(),
                 role: account.role,
                 auth_version: account.auth_version,
+                password_change_required: account.password_change_required,
             },
         );
         Ok(token)

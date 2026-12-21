@@ -1,6 +1,120 @@
 use super::*;
 
 #[test]
+fn metadata_is_published_atomically_and_moves_keep_blob() {
+    let root = std::env::temp_dir().join(format!("rfs2-metadata-{}", Uuid::new_v4()));
+    let password = b"fixture master password";
+    init_fixture(&root, password, Profile::STANDARD, None).unwrap();
+    let fixture = Arc::new(Fixture::open(&root).unwrap());
+    let key = fixture.unlock_key(password).unwrap();
+    let owner = {
+        let tx = fixture.db.begin_read().unwrap();
+        tx.open_table(USERS)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .0
+            .value()
+            .to_owned()
+    };
+    let tx = fixture.db.begin_write().unwrap();
+    tx.open_table(crate::metadata::FOLDERS).unwrap();
+    tx.commit().unwrap();
+    let accounts = fixture.accounts();
+    let folder = accounts.ensure_root_folder(&owner).unwrap();
+    let child = accounts
+        .create_folder(&owner, Some(&folder.id), "child")
+        .unwrap();
+    let files = Arc::new(Files::open(fixture.clone()).unwrap());
+    let id = Uuid::new_v4();
+    let mut upload = files.begin_upload(&key, &owner, id).unwrap();
+    upload.set_details(FileDetails {
+        filename: "test.txt".into(),
+        folder_id: folder.id,
+        created_at: 1,
+        modified_at: 1,
+    });
+    upload.push(b"content").unwrap();
+    assert!(
+        upload
+            .commit(
+                || false,
+                |phase| if phase == "pre-commit" {
+                    Err(io::Error::other("fault"))
+                } else {
+                    Ok(())
+                }
+            )
+            .is_err()
+    );
+    assert!(files.file_details(&owner, id).unwrap().is_none());
+    let mut upload = files.begin_upload(&key, &owner, id).unwrap();
+    upload.set_details(FileDetails {
+        filename: "test.txt".into(),
+        folder_id: child.id.clone(),
+        created_at: 1,
+        modified_at: 1,
+    });
+    upload.push(b"content").unwrap();
+    upload.finish(|| false).unwrap();
+    assert!(files.delete_empty_folder(&owner, &child.id).is_err());
+    assert!(
+        !files
+            .delete_empty_folder("another-owner", &child.id)
+            .unwrap()
+    );
+    assert!(
+        files
+            .update_details(
+                "other",
+                id,
+                files.file_details(&owner, id).unwrap().unwrap()
+            )
+            .is_err()
+    );
+    assert!(
+        files
+            .update_details(
+                &owner,
+                id,
+                FileDetails {
+                    filename: "bad".into(),
+                    folder_id: "unknown".into(),
+                    created_at: 1,
+                    modified_at: 2
+                }
+            )
+            .is_err()
+    );
+    files
+        .update_details(
+            &owner,
+            id,
+            FileDetails {
+                filename: "renamed.txt".into(),
+                folder_id: child.id.clone(),
+                created_at: 1,
+                modified_at: 2,
+            },
+        )
+        .unwrap();
+    let (mut reader, _) = files.open_file(&key, &owner, id).unwrap().unwrap();
+    let mut buffer = zeroize::Zeroizing::new(Vec::new());
+    reader.read_block(0, &mut buffer).unwrap();
+    assert_eq!(&buffer[..], b"content");
+    drop(reader);
+    assert!(files.delete(&owner, id, || false).unwrap());
+    assert!(files.file_details(&owner, id).unwrap().is_none());
+    assert!(files.delete_empty_folder(&owner, &child.id).unwrap());
+    drop(files);
+    drop(fixture);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn durable_publication_checkpoints_keep_previous_revision_until_commit() {
     let root = std::env::temp_dir().join(format!("rfs2-publication-{}", Uuid::new_v4()));
     let password = b"fixture master password";

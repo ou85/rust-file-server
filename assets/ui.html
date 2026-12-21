@@ -724,6 +724,15 @@
                 const size = document.createElement('td'); size.className = 'file-size'; size.textContent = formatSize(f.size); row.appendChild(size);
                 const actions = document.createElement('td'); actions.className = 'file-actions';
                 const actionsList = [];
+                actionsList.push(['Rename', async () => {
+                    const name = prompt('New file name:', f.filename);
+                    if (!name || name === f.filename) return;
+                    const response = await fetch(`/files/${encodeURIComponent(f.id)}/rename`, {
+                        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name})
+                    });
+                    if (response.ok) await load();
+                    else alert('Could not rename file.');
+                }]);
                 if (canOpen(f.filename)) actionsList.push(['Open', () => openFile(f.id)]);
                 actionsList.forEach(([text, action]) => {
                     const button = document.createElement('button'); button.textContent = text; button.addEventListener('click', action); actions.appendChild(button);

@@ -7,7 +7,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 
-pub(super) fn video_page(filename: &str, id: &str) -> ApiResult<Response> {
+pub(crate) fn video_page(filename: &str, id: &str) -> ApiResult<Response> {
     let mime = guess_mime(filename);
     if !mime.starts_with("video/") {
         return Err(ApiError::NotFound("Video file not found"));
@@ -50,7 +50,7 @@ pub(super) fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-pub(super) fn icon(name: &str) -> ApiResult<impl IntoResponse> {
+pub(crate) fn icon(name: &str) -> ApiResult<impl IntoResponse> {
     let (bytes, content_type) = match name {
         "cancel.png" => (
             include_bytes!("../../assets/icons/cancel.png").as_slice(),
@@ -95,7 +95,7 @@ pub(super) fn icon(name: &str) -> ApiResult<impl IntoResponse> {
     Ok(([(header::CONTENT_TYPE, content_type)], bytes))
 }
 
-pub(super) fn validate_relative_upload_path(path: &str) -> Result<String, ApiError> {
+pub(crate) fn validate_relative_upload_path(path: &str) -> Result<String, ApiError> {
     if path.is_empty() || path.len() > 1024 || path.starts_with('/') || path.contains('\\') {
         return Err(ApiError::BadRequest("Invalid relative upload path".into()));
     }
@@ -111,7 +111,7 @@ pub(super) fn validate_relative_upload_path(path: &str) -> Result<String, ApiErr
     Ok(path.to_owned())
 }
 
-pub(super) fn validate_folder_name(name: &str) -> Result<String, ApiError> {
+pub(crate) fn validate_folder_name(name: &str) -> Result<String, ApiError> {
     if name.is_empty()
         || name.len() > 255
         || name == "."
