@@ -108,13 +108,16 @@
             background: #fff;
             border-radius: 10px;
             padding: 1.5rem 2rem;
-            max-width: 24rem;
+            max-width: min(24rem, calc(100vw - 2rem));
+            min-width: 0;
+            overflow-wrap: anywhere;
             box-shadow: 0 4px 16px rgba(0,0,0,0.2);
         }
         .modal-box p {
             margin: 0 0 1.5rem 0;
             font-size: 1rem;
             color: #202124;
+            overflow-wrap: anywhere;
         }
         .modal-actions {
             display: flex;
@@ -339,13 +342,13 @@
         .files-table tr:not(.selected-row):hover td { background: #f6f6f4; }
         th:first-child, td:first-child { width: 36px; padding-right: 2px; }
         td.file-name { max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-        .files-table { width: 100%; margin-top: 1.375rem; table-layout: fixed; border: 0; border-radius: 0; box-shadow: none; }
+        .files-table { width: 100%; margin-top: 1.375rem; table-layout: fixed; border: 0; border-radius: 0; box-shadow: none; overflow: visible; }
         .files-table th, .files-table td { padding: .875rem .625rem; border-bottom: 1px solid #e5e5e2; }
         .files-table th:first-child, .files-table td:first-child { width: 2.25rem; }
         .files-table th:nth-child(2), .files-table td:nth-child(2) { width: auto; }
         .files-table th:nth-child(3), .files-table td:nth-child(3) { width: 8.125rem; }
         .files-table th:nth-child(4), .files-table td:nth-child(4) { width: 6rem; white-space: nowrap; }
-        .files-table th:last-child, .files-table td:last-child { width: 5.5rem; padding-left: 0; padding-right: 0; text-align: center; }
+        .files-table th:last-child, .files-table td:last-child { width: 6.25rem; padding-left: 0; padding-right: 0; text-align: right; }
         .files-table th { background: transparent; color: #858585; font-size: .8125rem; font-weight: 400; }
         .files-table td { font-size: .9375rem; }
         .files-table td.file-name { font-weight: 600; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
@@ -353,6 +356,14 @@
         .files-table th:nth-child(4), .files-table td.file-size { text-align: right; }
         .files-table td button { width: 3.75rem; height: 2.125rem; min-width: 0; margin: 0; padding: .375rem .5rem; border: 1px solid #d0d0d0; border-radius: .5rem; background: #fff; color: #222; }
         .files-table td button:hover { filter: none; border-color: #b9b9b5; background: #f0f0f0; }
+        .files-table td { padding-top: .35rem; padding-bottom: .35rem; }
+        .files-table td.file-actions { position: relative; white-space: nowrap; vertical-align: middle; }
+        .file-action-buttons { display: inline-flex; align-items: center; justify-content: flex-end; gap: .25rem; white-space: nowrap; }
+        .files-table td .folder-menu { min-width: 9rem; }
+        .files-table td .folder-menu button { display: flex; align-items: center; gap: .5rem; height: 2.125rem; padding: .375rem .5rem; }
+        .folder-menu svg { width: 1rem; height: 1rem; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+        .folder-menu hr { width: 100%; margin: .25rem 0; border: 0; border-top: 1px solid #e5e5e2; }
+        .files-table td .folder-menu button.delete { color: #c73d3d; }
         body.modal-open { overflow: hidden; }
         .modal-overlay { z-index: 1200; }
         .image-modal { display: none; position: fixed; inset: 0; z-index: 1100; align-items: center; justify-content: center; background: rgba(20, 20, 18, .9); }
@@ -373,7 +384,7 @@
         .image-modal-next::before { right: 1.5rem; transform: translateY(-50%) rotate(135deg); }
         .image-modal-nav:hover::before { border-color: #65db91; }
         .image-modal-caption { position: absolute; bottom: 0; left: 50%; max-width: 70%; transform: translateX(-50%); overflow: hidden; color: #fff; font-size: .875rem; text-overflow: ellipsis; white-space: nowrap; }
-        @media (max-width: 620px) { body { padding: 1.25rem 1rem 2.25rem; } .status-card, .files-card { padding: 1.125rem; } .file-toolbar { gap: .5rem; margin-top: 2rem; } .file-sort { width: 9.375rem; } .file-page-size { width: 6.25rem; } .files-table th, .files-table td { padding-left: .375rem; padding-right: .375rem; } .files-table th:first-child, .files-table td:first-child { width: 2rem; } .files-table th:nth-child(4), .files-table td:nth-child(4) { display: table-cell !important; width: 5rem; } .files-table th:last-child, .files-table td:last-child { width: 4.75rem; padding-left: 0; padding-right: 0; text-align: center; } }
+        @media (max-width: 620px) { body { padding: 1.25rem 1rem 2.25rem; } .status-card, .files-card { padding: 1.125rem; } .file-toolbar { gap: .5rem; margin-top: 2rem; } .file-sort { width: 9.375rem; } .file-page-size { width: 6.25rem; } .files-table th, .files-table td { padding-left: .375rem; padding-right: .375rem; } .files-table th:first-child, .files-table td:first-child { width: 2rem; } .files-table th:nth-child(4), .files-table td:nth-child(4) { display: table-cell !important; width: 5rem; } .files-table th:last-child, .files-table td:last-child { width: 6.25rem; padding-left: 0; padding-right: 0; text-align: right; } }
         body { padding-top: 0; }
         @media (max-width: 480px) {
             .files-table th:nth-child(3), .files-table td:nth-child(3) { display: none; }
@@ -723,33 +734,89 @@
                 const date = document.createElement('td'); date.className = 'file-date'; date.textContent = formatDate(f.created_at); row.appendChild(date);
                 const size = document.createElement('td'); size.className = 'file-size'; size.textContent = formatSize(f.size); row.appendChild(size);
                 const actions = document.createElement('td'); actions.className = 'file-actions';
-                const actionsList = [];
-                actionsList.push(['Rename', async () => {
-                    const name = prompt('New file name:', f.filename);
-                    if (!name || name === f.filename) return;
-                    const response = await fetch(`/files/${encodeURIComponent(f.id)}/rename`, {
-                        method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name})
-                    });
-                    if (response.ok) await load();
-                    else alert('Could not rename file.');
-                }]);
-                if (canOpen(f.filename)) actionsList.push(['Open', () => openFile(f.id)]);
-                actionsList.forEach(([text, action]) => {
-                    const button = document.createElement('button'); button.textContent = text; button.addEventListener('click', action); actions.appendChild(button);
-                });
+                const buttons = document.createElement('div'); buttons.className = 'file-action-buttons';
+                if (canOpen(f.filename)) {
+                    const open = document.createElement('button'); open.textContent = 'Open';
+                    open.onclick = () => openFile(f.id); buttons.appendChild(open);
+                }
+                const more = document.createElement('button'); more.type = 'button'; more.className = 'folder-menu-button';
+                more.textContent = '⋯'; more.setAttribute('aria-label', `Actions for ${f.filename}`);
+                more.onclick = event => { event.stopPropagation(); toggleMenu(actions, [
+                    ['Rename', 'rename', () => renameFile(f)],
+                    ['Move', 'move', () => moveFile(f)],
+                    null,
+                    ['Delete', 'delete', () => deleteFile(f.id)]
+                ]); };
+                buttons.appendChild(more); actions.appendChild(buttons);
                 row.appendChild(actions); table.appendChild(row);
             });
             renderSelectionToolbar();
         }
 
-        function toggleFolderMenu(container, folder) {
-            const current = container.querySelector('.folder-menu');
-            document.querySelectorAll('.folder-menu').forEach(menu => menu.remove());
-            if (current) return;
+        const menuIcons = {
+            rename: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
+            move: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V5h7l2 2h8v4M3 18h8m2-2h8m-3-3 3 3-3 3"/></svg>',
+            delete: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 4v6m4-6v6"/></svg>'
+        };
+
+        function closeMenus() { document.querySelectorAll('.folder-menu').forEach(menu => menu.remove()); }
+        function toggleMenu(container, items) {
+            const wasOpen = !!container.querySelector('.folder-menu');
+            closeMenus();
+            if (wasOpen) return;
             const menu = document.createElement('div'); menu.className = 'folder-menu';
-            const rename = document.createElement('button'); rename.type = 'button'; rename.textContent = 'Rename'; rename.onclick = event => { event.stopPropagation(); menu.remove(); renameFolder(folder); };
-            const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'delete'; remove.textContent = 'Delete'; remove.onclick = event => { event.stopPropagation(); menu.remove(); deleteFolder(folder); };
-            menu.append(rename, remove); container.appendChild(menu);
+            items.forEach(item => {
+                if (!item) { menu.appendChild(document.createElement('hr')); return; }
+                const [label, icon, action] = item;
+                const button = document.createElement('button'); button.type = 'button';
+                button.className = icon === 'delete' ? 'delete' : '';
+                button.innerHTML = menuIcons[icon];
+                button.appendChild(document.createTextNode(label));
+                button.onclick = event => { event.stopPropagation(); closeMenus(); action(); };
+                menu.appendChild(button);
+            });
+            container.appendChild(menu);
+        }
+        function toggleFolderMenu(container, folder) {
+            toggleMenu(container, [['Rename', 'rename', () => renameFolder(folder)], null,
+                ['Delete', 'delete', () => deleteFolder(folder)]]);
+        }
+        document.addEventListener('click', event => { if (!event.target.closest('.folder-menu')) closeMenus(); });
+        document.addEventListener('keydown', event => { if (event.key === 'Escape') closeMenus(); });
+
+        async function renameFile(file) {
+            const modal = document.getElementById('fileRenameModal');
+            const input = document.getElementById('fileRenameInput');
+            input.value = file.filename;
+            document.getElementById('fileRenameError').textContent = '';
+            modal.classList.add('active');
+            input.focus();
+            const dot = file.filename.lastIndexOf('.');
+            input.setSelectionRange(0, dot > 0 ? dot : file.filename.length);
+            document.getElementById('fileRenameForm').onsubmit = async event => {
+                event.preventDefault();
+                const response = await fetch(`/files/${encodeURIComponent(file.id)}/rename`, {
+                    method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: input.value})
+                });
+                if (!response.ok) { document.getElementById('fileRenameError').textContent = 'Could not rename file.'; return; }
+                modal.classList.remove('active'); await load();
+            };
+        }
+
+        function moveFile(file) {
+            const modal = document.getElementById('fileMoveModal');
+            const select = document.getElementById('fileMoveSelect');
+            select.replaceChildren(...Array.from(document.getElementById('moveFolderSelect').options).map(option => option.cloneNode(true)));
+            select.selectedIndex = 0;
+            modal.classList.add('active');
+            document.getElementById('fileMoveForm').onsubmit = async event => {
+                event.preventDefault();
+                if (!select.value) return;
+                const response = await fetch('/files/move', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids: [file.id], folder_id: select.value}) });
+                if (!response.ok) { document.getElementById('fileMoveError').textContent = 'Could not move file.'; return; }
+                modal.classList.remove('active'); await load(true);
+            };
+            document.getElementById('fileMoveError').textContent = '';
         }
 
         function renderPagination() {
@@ -1048,6 +1115,9 @@
         }
 
         document.addEventListener('keydown', event => {
+            if (event.key === 'Escape') {
+                for (const id of ['fileRenameModal', 'fileMoveModal']) document.getElementById(id).classList.remove('active');
+            }
             const folderModal = document.getElementById('folderCreateModal');
             if (event.key === 'Escape' && folderModal?.classList.contains('active')) {
                 event.preventDefault();
@@ -1282,6 +1352,24 @@
             .catch(() => {});
     </script>
 
+    <div class="modal-overlay" id="fileRenameModal" onclick="if(event.target === this) this.classList.remove('active')">
+        <div class="modal-box folder-modal-box" role="dialog" aria-modal="true" aria-labelledby="fileRenameTitle">
+            <h3 class="folder-modal-title" id="fileRenameTitle">Rename file</h3>
+            <form id="fileRenameForm"><input class="folder-modal-input" id="fileRenameInput" required maxlength="255" aria-label="File name">
+                <p class="folder-modal-error" id="fileRenameError" role="alert"></p>
+                <div class="modal-actions"><button type="button" class="modal-btn-no" onclick="document.getElementById('fileRenameModal').classList.remove('active')">Cancel</button><button class="modal-btn-yes folder-modal-create">Save</button></div>
+            </form>
+        </div>
+    </div>
+    <div class="modal-overlay" id="fileMoveModal" onclick="if(event.target === this) this.classList.remove('active')">
+        <div class="modal-box folder-modal-box" role="dialog" aria-modal="true" aria-labelledby="fileMoveTitle">
+            <h3 class="folder-modal-title" id="fileMoveTitle">Move file</h3>
+            <form id="fileMoveForm"><select class="folder-modal-input" id="fileMoveSelect" required aria-label="Destination folder"></select>
+                <p class="folder-modal-error" id="fileMoveError" role="alert"></p>
+                <div class="modal-actions"><button type="button" class="modal-btn-no" onclick="document.getElementById('fileMoveModal').classList.remove('active')">Cancel</button><button class="modal-btn-yes folder-modal-create">Move</button></div>
+            </form>
+        </div>
+    </div>
     <div class="modal-overlay" id="folderCreateModal" role="dialog" aria-modal="true" aria-labelledby="folderCreateTitle" onclick="if(event.target === this) closeFolderCreateModal()">
         <div class="modal-box folder-modal-box" onclick="event.stopPropagation()">
             <h3 class="folder-modal-title" id="folderCreateTitle">Create new folder</h3>
