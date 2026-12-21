@@ -105,9 +105,14 @@ pub fn recovery_data_dir(args: &[String]) -> Result<PathBuf, ConfigError> {
 }
 
 fn bind_address(local_only: bool) -> Result<String, ConfigError> {
+    let dotenv = default_data_dir()?.with_file_name(".env");
+    bind_address_from(local_only, &dotenv)
+}
+
+fn bind_address_from(local_only: bool, dotenv: &std::path::Path) -> Result<String, ConfigError> {
     let port = match std::env::var("PORT") {
         Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => dotenvy::dotenv_iter()
+        Err(std::env::VarError::NotPresent) => dotenvy::from_path_iter(dotenv)
             .ok()
             .and_then(|mut entries| {
                 entries.find_map(|entry| {
@@ -149,8 +154,8 @@ pub fn usage() -> String {
          By default the server listens on 0.0.0.0 and stores data next to the executable.\n\
          --local            listen only on 127.0.0.1\n\
          --data-dir <PATH>  data directory (also configurable with RFS_DATA_DIR)\n\
-         --socket PATH      Unix control socket (default /run/filesrv/control.sock)\n\
-         init --data-dir PATH [--resume]  initialize an absent RFS2 data directory\n\
+         --socket PATH      Unix control socket (default data/control.sock)\n\
+         init [--data-dir PATH] [--resume]  initialize an absent RFS2 data directory\n\
          list-users [--data-dir PATH]  list local accounts\n\
          reset-password USERNAME [--data-dir PATH]  reset an account password offline\n\n\
          verify --full [--data-dir PATH]  verify RFS2 storage offline\n\
@@ -165,7 +170,7 @@ pub fn usage() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, bind_address, parse_port};
+    use super::{ConfigError, bind_address_from, parse_port};
 
     #[test]
     fn invalid_configuration_has_actionable_errors() {
@@ -185,7 +190,10 @@ mod tests {
     fn runtime_port_reads_synthetic_dotenv_with_os_precedence() {
         const EXPECTED: &str = "RFS_TEST_EXPECTED_ADDRESS";
         if let Some(expected) = std::env::var_os(EXPECTED) {
-            assert_eq!(bind_address(true).unwrap(), expected.to_str().unwrap());
+            assert_eq!(
+                bind_address_from(true, std::path::Path::new(".env")).unwrap(),
+                expected.to_str().unwrap()
+            );
             assert!(std::env::var_os("RFS_TEST_DOTENV_ONLY").is_none());
             return;
         }

@@ -9,7 +9,6 @@ const REGISTRATION: &str = ".rfs2-installation";
 struct Destination {
     parent: File,
     name: OsString,
-    lock: PathBuf,
     stage: PathBuf,
 }
 
@@ -48,7 +47,6 @@ impl Destination {
         Ok(Self {
             parent,
             name: name.to_owned(),
-            lock: root.join(format!(".rfs2-init-{identifier}.lock")),
             stage: root.join(format!(".rfs2-init-{identifier}.stage")),
         })
     }
@@ -82,26 +80,23 @@ fn registered_identity(dir: &File, name: &std::ffi::OsStr) -> Result<[u8; 16]> {
     Ok(identity)
 }
 
-pub(super) fn lock_registered(path: &Path, dir: &File) -> Result<Option<(File, [u8; 16])>> {
+pub(super) fn registered_installation(path: &Path, dir: &File) -> Result<Option<[u8; 16]>> {
     match proc_path(dir).join(REGISTRATION).symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
         Ok(_) => {}
     }
     let destination = Destination::open(path)?;
-    let lock = private_file(&destination.lock, true)?;
-    flock(&lock)?;
     let installed = private_directory(&destination.output())?.metadata()?;
     let opened = dir.metadata()?;
     if (installed.dev(), installed.ino()) != (opened.dev(), opened.ino()) {
         return Err("RFS2 installation path changed while opening".into());
     }
-    Ok(Some((lock, registered_identity(dir, &destination.name)?)))
+    Ok(Some(registered_identity(dir, &destination.name)?))
 }
 
 pub struct Initializer {
     destination: Destination,
-    _lock: File,
     resume: bool,
 }
 
@@ -109,19 +104,8 @@ impl Initializer {
     pub fn open(path: &Path, resume: bool) -> Result<Self> {
         let destination = Destination::open(path)?;
         destination.require_absent()?;
-        let lock = if !resume {
-            match create_file(&destination.lock) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    private_file(&destination.lock, true)?
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            private_file(&destination.lock, true)?
-        };
-        private_metadata(&lock, 0o600)?;
-        flock(&lock)?;
+        // Serialize initialization without leaving a lockfile outside storage.
+        flock(&destination.parent)?;
         destination.require_absent()?;
         if resume {
             private_directory(&destination.stage)?;
@@ -131,11 +115,8 @@ impl Initializer {
                 "Staged installation exists. Use init --resume or move the incomplete staging directory aside before retrying",
             )?;
         }
-        lock.sync_all()?;
-        destination.parent.sync_all()?;
         Ok(Self {
             destination,
-            _lock: lock,
             resume,
         })
     }
@@ -419,8 +400,8 @@ mod tests {
             );
         }
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o700);
-        // The lock is outside the directory and the registration rejects a
-        // different basename even if the directory and its contents are intact.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        // Registration still rejects a different basename.
         let renamed = root.join("different-name");
         fs::rename(&target, &renamed).unwrap();
         assert!(Fixture::open_runtime(&renamed).is_err());

@@ -263,14 +263,12 @@ pub struct Fixture {
 
 struct InstallationLock {
     _internal: File,
-    external: Option<(File, [u8; 16])>,
+    registration: Option<[u8; 16]>,
 }
 
 impl InstallationLock {
     fn check(&self, state: State) -> Result<()> {
-        if self.external.as_ref().map(|(_, identity)| *identity)
-            != state.production.then_some(state.installation)
-        {
+        if self.registration != state.production.then_some(state.installation) {
             return Err("RFS2 installation registration does not match Redb".into());
         }
         Ok(())
@@ -290,14 +288,14 @@ fn lock_fixture(path: &Path) -> Result<(File, InstallationLock)> {
 
 fn lock_directory(path: &Path, dir: File) -> Result<(File, InstallationLock)> {
     let root = proc_path(&dir);
-    let external = initialization::lock_registered(path, &dir)?;
     let internal = private_file(&root.join(".key-management.lock"), true)?;
     flock(&internal)?;
+    let registration = initialization::registered_installation(path, &dir)?;
     Ok((
         dir,
         InstallationLock {
             _internal: internal,
-            external,
+            registration,
         },
     ))
 }

@@ -17,7 +17,7 @@ use rust_file_server::{
 use std::{
     error::Error,
     fs::{self, OpenOptions},
-    io,
+    io::{self, IsTerminal},
     os::{
         fd::AsRawFd,
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -34,7 +34,6 @@ use tokio::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const SOCKET: &str = "/run/filesrv/control.sock";
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -495,6 +494,24 @@ async fn serve(
     })
     .await?;
     let (files, fixture) = initialized?;
+    let gate = Arc::new(Gate::new());
+    if !experimental && io::stdin().is_terminal() {
+        let mut secret = SecretPage::new(1026)?;
+        let len = tokio::select! {
+            result = crate::tools::password::prompt_master_into(&mut secret) => result?,
+            _ = term.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+        };
+        let installation = fixture.clone();
+        let key = tokio::task::spawn_blocking(move || {
+            installation
+                .unlock_key(&secret[..len])
+                .map_err(|error| error.to_string())
+        })
+        .await??;
+        gate.begin_unlock();
+        gate.finish_unlock(Some(key));
+    }
     let socket = Socket::bind(&socket)?;
     let tcp = TcpListener::bind(address).await?;
     let kind = if experimental {
@@ -502,8 +519,7 @@ async fn serve(
     } else {
         "HTTP"
     };
-    println!("Locked, {kind} on {}", tcp.local_addr()?);
-    let gate = Arc::new(Gate::new());
+    println!("{:?}, {kind} on {}", gate.phase(), tcp.local_addr()?);
     let mut clients = JoinSet::new();
     let (stop_control, _) = watch::channel(());
     let (shutdown, http_stop) = tokio::sync::oneshot::channel();
@@ -512,6 +528,7 @@ async fn serve(
         files: files.clone(),
         bytes_per_second: scrub_rate,
     });
+    scrub.start(&gate);
     let app = runtime_router(gate.clone(), experimental).merge(files_http::file_routes(
         gate.clone(),
         files,
@@ -560,7 +577,7 @@ async fn serve(
 
 pub async fn serve_production(args: &[String]) -> Result<()> {
     let (data, address, socket) = crate::config::server_args(args)?;
-    let socket = socket.unwrap_or_else(|| PathBuf::from(SOCKET));
+    let socket = socket.unwrap_or_else(|| data.join("control.sock"));
     serve(data, socket, &address, false, true, 1_048_576).await
 }
 
@@ -601,10 +618,15 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
             _ => return Err(USAGE.into()),
         }
     }
-    let path = socket.unwrap_or_else(|| PathBuf::from(SOCKET));
+    let data = if is_server {
+        data.ok_or(USAGE)?
+    } else {
+        crate::config::recovery_data_dir(&[])?
+    };
+    let path = socket.unwrap_or_else(|| data.join("control.sock"));
     if is_server {
         return serve(
-            data.ok_or(USAGE)?,
+            data,
             path,
             &format!("127.0.0.1:{}", port.unwrap_or(3000)),
             true,

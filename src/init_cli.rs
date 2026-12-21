@@ -3,7 +3,7 @@ use rust_file_server::secure_memory::{self, SecretPage};
 use std::{error::Error, path::PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "Usage: rust-file-server init --data-dir PATH [--resume]";
+const USAGE: &str = "Usage: rust-file-server init [--data-dir PATH] [--resume]";
 
 pub async fn run(args: &[String]) -> Result<()> {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
@@ -26,7 +26,10 @@ pub async fn run(args: &[String]) -> Result<()> {
             _ => return Err(USAGE.into()),
         }
     }
-    let path = path.ok_or(USAGE)?;
+    let path = match path {
+        Some(path) => path,
+        None => crate::config::recovery_data_dir(&[])?,
+    };
     secure_memory::configure(true)?;
     let initializer = Initializer::open(&path, resume)?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

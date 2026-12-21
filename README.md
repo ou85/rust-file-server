@@ -80,41 +80,39 @@ src/
 
 ## Running RFS2
 
-```bash
-cargo run -- --local --data-dir /path/to/existing-rfs2
-```
-
-Normal startup opens an existing, prepared RFS2 store in Locked state. The
-default HTTP bind is `0.0.0.0:3000`. Use `--local` for loopback. The
-server reads `PORT` from the OS environment first and falls back to `PORT`
-in `.env` at runtime. Use `--socket PATH` to override
-`/run/filesrv/control.sock`. The control socket's parent must already exist
-with private permissions. Use `status`, `unlock` and `lock` to manage the server.
-The experimental fixture server remains available and binds to loopback.
-GUI integration is a follow-up.
-
-### Initialize a production installation
+Place the executable as `filesrv` and put `.env` beside it. Set
+`PORT=8082` for the test installation, then run:
 
 ```bash
-cargo run -- init --data-dir /path/to/new-data
+./filesrv init
+./filesrv
 ```
 
-Use a trusted existing parent directory and a data directory path that does
-not yet exist. The terminal asks for a master password of at least 16 UTF-8
-bytes, an administrator username and a separate administrator password of at
-least 8 bytes. Both passwords are entered twice with echo disabled. The master
-password opens the installation via `unlock`. The administrator password is
-used for `POST /login` after unlock.
+`init` creates the executable's sibling `data/` directory and refuses to
+overwrite an existing destination. It prompts for a master password of at
+least 16 UTF-8 bytes and a separate administrator password of at least 8
+bytes. Passwords are entered with echo disabled.
+
+On a terminal, `./filesrv` asks for the master password before opening
+the HTTP listener. The OS environment takes precedence over `.env`;
+the default address is `0.0.0.0:3000`. Use `--local` for loopback.
+On a non-interactive launch, such as systemd, the server starts Locked.
+Run `./filesrv unlock` with a terminal to unlock it. The commands
+`status`, `unlock` and `lock` use `data/control.sock` by default.
+Override the path with `--socket PATH` when needed.
+
+Run the Linux startup integration test with
+`python3 tests/startup.py target/debug/rust-file-server` after building
+the binary. The test uses Python's `pexpect` package and temporary storage.
 
 Initialization publishes the prepared directory atomically. If it stops before
 publication and the data directory is still absent, run
-`init --data-dir /path/to/new-data --resume` to verify and publish a complete
+`./filesrv init --resume` to verify and publish a complete
 staging directory. An incomplete stage is preserved as a sibling named
 `.rfs2-init-<sha256-of-directory-name>.stage`. Move it aside before explicitly
 retrying a fresh initialization. If the destination already exists after an
 interruption, use `verify --full --data-dir PATH` to verify the published
-installation. Keep the sibling `.rfs2-init-<sha256-of-directory-name>.lock`
-alongside the registered installation.
+installation. Runtime locks and the Unix socket are stored under `data/`.
 
 
 ## Building
@@ -135,7 +133,7 @@ strip target/release/rust-file-server
 
 The main application uses RFS2 keys from the installation. Building it requires
 no encryption key or dotenv configuration. Startup rejects RFS1 storage.
-Production initialization uses `init --data-dir PATH`.
+Production initialization uses `./filesrv init`.
 
 ### Offline account recovery
 
@@ -230,19 +228,16 @@ the port is available.
 
 ```bash
 cd ~/Apps/filesrv-rfs2
-./filesrv init --data-dir "$PWD/data"
-mkdir -m 700 -- "$PWD/run"
-./filesrv --data-dir "$PWD/data" --socket "$PWD/run/control.sock"
+./filesrv init
+./filesrv
 ```
 
 The server binds to `0.0.0.0:8082` with this configuration. From another
 LAN device, open `http://<server-LAN-IP>:8082/` if the host firewall allows
 connections to that port.
 
-Initialization prompts for the master and administrator passwords on the
-terminal. Run the server command only after initialization succeeds. It
-starts Locked. To unlock it explicitly from a second terminal, run
-`~/Apps/filesrv-rfs2/filesrv unlock --socket ~/Apps/filesrv-rfs2/run/control.sock`.
+After initialization, the foreground server prompts for the master
+password and begins serving when the storage is unlocked.
 The deployment installs no systemd unit. If managing the test with
 systemd, use a distinct unit, for example `filesrv-rfs2-test.service`,
 and start or enable it only after successful manual initialization.
