@@ -1,0 +1,281 @@
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs::{self, DirBuilder, File},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, TcpStream},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::{DirBuilderExt, FileTypeExt},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(90);
+const MASTER: &str = "synthetic master password";
+const ADMIN: &str = "synthetic administrator password";
+
+struct Installation(PathBuf);
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Process(Child);
+
+impl Process {
+    fn wait(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "server process did not exit");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Output {
+    chunks: Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+}
+
+impl Output {
+    fn new(mut reader: impl Read + Send + 'static) -> Self {
+        let (sender, chunks) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 || sender.send(buffer[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            chunks,
+            pending: Vec::new(),
+        }
+    }
+
+    fn through(&mut self, marker: &str) -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(start) = self
+                .pending
+                .windows(marker.len())
+                .position(|bytes| bytes == marker.as_bytes())
+            {
+                let output: Vec<_> = self.pending.drain(..start + marker.len()).collect();
+                return String::from_utf8_lossy(&output).into_owned();
+            }
+            let chunk = self
+                .chunks
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "waiting for {marker:?}: {error}; output: {}",
+                        String::from_utf8_lossy(&self.pending)
+                    )
+                });
+            self.pending.extend(chunk);
+        }
+    }
+
+    fn port(&mut self, phase: &str) -> u16 {
+        self.through(&format!("{phase}, HTTP on 0.0.0.0:"));
+        self.port_suffix()
+    }
+
+    fn port_suffix(&mut self) -> u16 {
+        let port = self.through("\n").trim().parse().unwrap();
+        assert_ne!(port, 3000, "PORT=0 should select an ephemeral port");
+        port
+    }
+}
+
+struct Terminal {
+    process: Process,
+    input: File,
+    output: Output,
+}
+
+impl Terminal {
+    fn spawn(mut command: Command) -> Self {
+        let (mut master, mut slave) = (-1, -1);
+        // openpty initializes both descriptors on success. Each is owned by
+        // exactly one File and the slave becomes the child's standard streams.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0,
+            "openpty: {}",
+            io::Error::last_os_error()
+        );
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        // Prevent the child from retaining the PTY master after exec.
+        assert_ne!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+            -1
+        );
+        command
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        // The application opens /dev/tty for hidden input. Give it a new
+        // session and make its already-connected stdin the controlling TTY.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let process = Process(command.spawn().unwrap());
+        drop(command);
+        let output = Output::new(master.try_clone().unwrap());
+        Self {
+            process,
+            input: master,
+            output,
+        }
+    }
+
+    fn reply(&mut self, prompt: &str, value: &str) {
+        self.output.through(prompt);
+        writeln!(self.input, "{value}").unwrap();
+    }
+}
+
+fn command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .current_dir(std::env::temp_dir())
+        .env_remove("PORT")
+        .env_remove("RFS_DATA_DIR");
+    command
+}
+
+fn readiness(port: u16, expected: u16) {
+    let mut stream =
+        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(5))
+            .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {expected} ")),
+        "{response}"
+    );
+}
+
+fn assert_layout(app: &Path) {
+    let mut names: Vec<_> = fs::read_dir(app)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".env", "data", "filesrv"]);
+}
+
+#[test]
+fn terminal_and_service_startup_use_application_directory() {
+    let app =
+        Installation(std::env::temp_dir().join(format!("rfs-startup-{}", uuid::Uuid::new_v4())));
+    DirBuilder::new().mode(0o700).create(&app.0).unwrap();
+    let executable = app.0.join("filesrv");
+    fs::copy(env!("CARGO_BIN_EXE_rust-file-server"), &executable).unwrap();
+    fs::write(app.0.join(".env"), "PORT=0\n").unwrap();
+
+    let mut init = command(&executable);
+    init.arg("init");
+    {
+        let mut terminal = Terminal::spawn(init);
+        terminal.reply("New master password: ", MASTER);
+        terminal.reply("Repeat new master password: ", MASTER);
+        terminal.reply("Administrator username: ", "operator");
+        terminal.reply("New administrator password: ", ADMIN);
+        terminal.reply("Repeat new administrator password: ", ADMIN);
+        terminal.output.through("RFS2 initialization complete");
+        assert!(terminal.process.wait().success());
+    }
+    assert_layout(&app.0);
+
+    let socket = app.0.join("data/control.sock");
+    {
+        let mut terminal = Terminal::spawn(command(&executable));
+        terminal.reply("Master password: ", MASTER);
+        let output = terminal.output.through("Unlocked, HTTP on 0.0.0.0:");
+        assert!(!output.contains(MASTER), "master password was echoed");
+        let port = terminal.output.port_suffix();
+        readiness(port, 204);
+        assert!(
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        terminal.process.0.kill().unwrap();
+        terminal.process.wait();
+    }
+    assert!(socket.exists(), "SIGKILL should leave a stale socket");
+
+    let mut server = Process(
+        command(&executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let port = Output::new(server.0.stdout.take().unwrap()).port("Locked");
+    readiness(port, 503);
+    let mut unlock = command(&executable);
+    unlock.arg("unlock");
+    {
+        let mut terminal = Terminal::spawn(unlock);
+        terminal.reply("Master password: ", MASTER);
+        terminal.output.through("Unlocked");
+        assert!(terminal.process.wait().success());
+    }
+    readiness(port, 204);
+    assert!(command(&executable).arg("lock").status().unwrap().success());
+    readiness(port, 503);
+    // The child is still ours and has not been reaped, so the PID cannot be reused.
+    assert_eq!(
+        unsafe { libc::kill(server.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    assert!(server.wait().success());
+    assert!(!socket.exists());
+    assert_layout(&app.0);
+}

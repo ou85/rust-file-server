@@ -101,9 +101,8 @@ Run `./filesrv unlock` with a terminal to unlock it. The commands
 `status`, `unlock` and `lock` use `data/control.sock` by default.
 Override the path with `--socket PATH` when needed.
 
-Run the Linux startup integration test with
-`python3 tests/startup.py target/debug/rust-file-server` after building
-the binary. The test uses Python's `pexpect` package and temporary storage.
+Run the Linux startup integration test with `cargo test --locked --test startup`.
+It uses temporary storage, a system PTY, and local HTTP and Unix sockets.
 
 Initialization publishes the prepared directory atomically. If it stops before
 publication and the data directory is still absent, run
