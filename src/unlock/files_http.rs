@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 
 #[derive(Clone)]
 struct Service {
+    account_lock: Arc<Mutex<()>>,
+    account_operations: Arc<Mutex<std::collections::HashMap<String, watch::Sender<()>>>>,
     uploads: Arc<Mutex<UploadRegistry>>,
     gate: Arc<Gate>,
     files: Arc<Files>,
@@ -32,12 +34,30 @@ struct Service {
 struct Job {
     root: Arc<SecretKey>,
     cancelled: watch::Receiver<()>,
+    account_cancelled: Option<watch::Receiver<()>>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Job {
     fn cancelled(&self) -> bool {
         self.cancelled.has_changed().unwrap_or(true)
+            || self
+                .account_cancelled
+                .as_ref()
+                .is_some_and(|signal| signal.has_changed().unwrap_or(true))
+    }
+
+    async fn wait_cancelled(&self) {
+        let mut global = self.cancelled.clone();
+        wait_for_cancel(&mut global, self.account_cancelled.clone()).await
+    }
+}
+
+async fn wait_for_cancel(global: &mut watch::Receiver<()>, account: Option<watch::Receiver<()>>) {
+    if let Some(mut account) = account {
+        tokio::select! { _ = global.changed() => {}, _ = account.changed() => {} }
+    } else {
+        let _ = global.changed().await;
     }
 }
 
@@ -84,6 +104,14 @@ impl Service {
             Arc::new(Job {
                 root: root.clone(),
                 cancelled: state.operations.subscribe(),
+                account_cancelled: owner.as_ref().map(|id| {
+                    self.account_operations
+                        .lock()
+                        .unwrap()
+                        .entry(id.clone())
+                        .or_insert_with(|| watch::channel(()).0)
+                        .subscribe()
+                }),
                 _permit: permit,
             }),
             owner,
@@ -110,6 +138,7 @@ pub(super) fn file_routes(gate: Arc<Gate>, files: Arc<Files>, experimental: bool
         } else {
             Router::new()
                 .route("/", get(home))
+                .merge(admin_http::routes())
                 .route("/files", get(list_files).delete(bulk_delete))
                 .route("/files/move", post(move_files))
                 .route("/files/{id}/rename", put(rename_file))
@@ -134,6 +163,8 @@ pub(super) fn file_routes(gate: Arc<Gate>, files: Arc<Files>, experimental: bool
         .route(file_path, get(download).merge(put(upload)).delete(delete))
         .layer(DefaultBodyLimit::max(8192))
         .with_state(Service {
+            account_lock: Arc::default(),
+            account_operations: Arc::default(),
             uploads: Arc::default(),
             gate,
             files,
@@ -175,7 +206,7 @@ async fn home(State(service): State<Service>, jar: CookieJar) -> Response {
         Some(session) if session.role == crate::domain::UserRole::User => {
             Html(include_str!("../../assets/ui.html")).into_response()
         }
-        Some(_) => StatusCode::FORBIDDEN.into_response(),
+        Some(_) => axum::response::Redirect::to("/admin").into_response(),
     }
 }
 
@@ -344,19 +375,33 @@ async fn change_password(
     .await
     .map_err(internal)?
     .map_err(internal)?;
-    let files = service.files.clone();
-    let id = current.user_id.clone();
-    let version = current.auth_version;
-    let updated = tokio::task::spawn_blocking(move || {
-        files.change_password(&id, version, &hash).map_err(internal)
+    let worker = service.clone();
+    let old_token = jar
+        .get(service.cookie_name)
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .value()
+        .to_owned();
+    let token = tokio::task::spawn_blocking(move || {
+        let _accounts = worker.account_lock.lock().unwrap();
+        if lease.has_changed().unwrap_or(true) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if worker.gate.sessions.get(&old_token).is_none() {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let updated = worker
+            .files
+            .change_password(&current.user_id, current.auth_version, &hash)
+            .map_err(internal)?;
+        let state = worker.gate.lifecycle.lock().unwrap();
+        if state.phase != Phase::Unlocked || lease.has_changed().unwrap_or(true) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        worker.gate.sessions.revoke_user(&updated.id);
+        worker.gate.sessions.create(&updated).map_err(internal)
     })
     .await
     .map_err(internal)??;
-    if lease.has_changed().unwrap_or(true) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    service.gate.sessions.revoke_user(&updated.id);
-    let token = service.gate.sessions.create(&updated).map_err(internal)?;
     let cookie = HeaderValue::from_str(&format!(
         "{}={token}; Path=/; HttpOnly; SameSite=Strict",
         service.cookie_name
@@ -368,27 +413,37 @@ async fn change_password(
 async fn login(State(service): State<Service>, request: Request) -> HttpResult<Response> {
     let (job, _, _) = service.admit(None)?;
     use axum::extract::FromRequest;
-    let mut cancel = job.cancelled.clone();
     let Json(LoginRequest { username, password }) = tokio::select! {
         biased;
-        _ = cancel.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        _ = job.wait_cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
         result = Json::<LoginRequest>::from_request(request, &()) => result.map_err(|_| StatusCode::BAD_REQUEST)?,
     };
     let password = Zeroizing::new(password);
-    let files = service.files.clone();
-    let worker = job.clone();
-    let user = tokio::task::spawn_blocking(move || {
-        let _worker = worker;
-        files.login(&username, &password).map_err(internal)
+    let worker = service.clone();
+    let token = tokio::task::spawn_blocking(move || {
+        let user = worker
+            .files
+            .login(&username, &password)
+            .map_err(internal)?
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let _accounts = worker.account_lock.lock().unwrap();
+        let current = worker
+            .files
+            .accounts()
+            .get_user(&user.id)
+            .map_err(internal)?
+            .filter(|current| {
+                current.auth_version == user.auth_version && current.username == user.username
+            })
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let state = worker.gate.lifecycle.lock().unwrap();
+        if state.phase != Phase::Unlocked || job.cancelled() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        worker.gate.sessions.create(&current).map_err(internal)
     })
     .await
-    .map_err(internal)??
-    .ok_or(StatusCode::UNAUTHORIZED)?;
-    let state = service.gate.lifecycle.lock().unwrap();
-    if state.phase != Phase::Unlocked || job.cancelled() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
-    let token = service.gate.sessions.create(&user).map_err(internal)?;
+    .map_err(internal)??;
     let cookie = HeaderValue::from_str(&format!(
         "{}={token}; Path={}; HttpOnly; SameSite=Strict",
         service.cookie_name, service.cookie_path
@@ -406,7 +461,6 @@ async fn upload(
     let (job, owner, _) = service.admit(Some(&jar))?;
     let owner = owner.expect("authenticated request has owner");
     let id = Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let mut cancel = job.cancelled.clone();
     let mut body = request.into_body().into_data_stream();
     let files = service.files.clone();
     let worker = job.clone();
@@ -423,7 +477,7 @@ async fn upload(
     loop {
         let bytes = tokio::select! {
             biased;
-            _ = cancel.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            _ = job.wait_cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
             item = body.next() => match item {
                 Some(Ok(bytes)) => bytes,
                 Some(Err(_)) => return Err(StatusCode::BAD_REQUEST),
@@ -597,12 +651,13 @@ async fn transfer(
     };
     response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
     let (send, receive) = mpsc::channel(1);
+    let account_cancel = job.account_cancelled.clone();
     tokio::spawn(produce(reader, job, send, start, end, id));
     let body = stream::unfold(receive, |mut rx| async {
         rx.recv().await.map(|item| (item, rx))
     })
     .take_until(async move {
-        let _ = body_cancel.changed().await;
+        wait_for_cancel(&mut body_cancel, account_cancel).await;
     });
     Ok((status, response_headers, Body::from_stream(body)).into_response())
 }
@@ -615,11 +670,10 @@ async fn produce(
     end: u64,
     id: Uuid,
 ) {
-    let mut cancel = job.cancelled.clone();
     while start < end {
         let permit = tokio::select! {
             biased;
-            _ = cancel.changed() => return,
+            _ = job.wait_cancelled() => return,
             result = send.reserve() => match result { Ok(permit) => permit, Err(_) => return },
         };
         let worker = job.clone();
@@ -727,10 +781,9 @@ async fn multipart_upload(
         registry: service.uploads.clone(),
         key: Some(key),
     };
-    let mut locking = job.cancelled.clone();
     let (id, writer) = tokio::select! {
         biased;
-        _ = locking.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        _ = job.wait_cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
         _ = cancelled.changed() => return Err(StatusCode::CONFLICT),
         result = async {
             let mut multipart = Multipart::from_request(request, &()).await.map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -1012,3 +1065,5 @@ async fn storage_usage(
     })
     .await
 }
+
+mod admin_http;

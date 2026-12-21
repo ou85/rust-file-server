@@ -409,6 +409,15 @@ impl Files {
                 .reconcile(|_| Ok(()))?
                 .summary("startup structural scan")
         );
+        if files.production {
+            for account in files.accounts().list_users()? {
+                if account.deletion_pending
+                    && let Err(error) = files.finish_account_deletion(&account.id, || false)
+                {
+                    eprintln!("Pending account deletion {}: {error}", account.id);
+                }
+            }
+        }
         Ok((files, fixture))
     }
 

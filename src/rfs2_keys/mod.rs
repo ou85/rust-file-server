@@ -348,15 +348,30 @@ pub fn wrap_user(
     owner: &[u8; 16],
     key: &SecretKey,
 ) -> Result<[u8; 81]> {
-    let (info, aad) = user_material(&ring.installation, owner, generation);
+    wrap_user_active(
+        ring.key(generation)?,
+        &ring.installation,
+        generation,
+        owner,
+        key,
+    )
+}
+
+pub fn wrap_user_active(
+    root: &SecretKey,
+    installation: &[u8; 16],
+    generation: u64,
+    owner: &[u8; 16],
+    key: &SecretKey,
+) -> Result<[u8; 81]> {
+    let (info, aad) = user_material(installation, owner, generation);
     let mut out = [0; 81];
     let mut nonce = [0; 24];
     random(&mut nonce)?;
     out[0] = 1;
     out[1..9].copy_from_slice(&generation.to_le_bytes());
     out[9..33].copy_from_slice(&nonce);
-    ring.key(generation)?
-        .derive(&ring.installation, &info)?
+    root.derive(installation, &info)?
         .seal(&nonce, &aad, key, &mut out[33..])?;
     Ok(out)
 }

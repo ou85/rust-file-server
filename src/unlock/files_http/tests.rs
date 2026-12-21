@@ -805,3 +805,263 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
     drop(fixture);
     fs::remove_dir_all(data).unwrap();
 }
+
+#[tokio::test]
+async fn production_admin_manages_accounts_and_enforces_authorization() {
+    let root = std::env::temp_dir().join(format!("rfs-admin-{}", Uuid::new_v4()));
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let data = root.join("data");
+    let master = b"synthetic administrator master password";
+    crate::key_store::initialization::Initializer::open(&data, false)
+        .unwrap()
+        .initialize(
+            master,
+            "operator",
+            crate::auth::hash_password("operator-password").unwrap(),
+        )
+        .unwrap();
+    let (files, fixture) = Files::start(Fixture::open_runtime(&data).unwrap(), false).unwrap();
+    let files = Arc::new(files);
+    let gate = Arc::new(Gate::new());
+    let app =
+        runtime_router(gate.clone(), false).merge(file_routes(gate.clone(), files.clone(), false));
+    let send = |method: &'static str, path: String, cookie: String, json: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::COOKIE, cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        send(
+            "GET",
+            "/admin/users".into(),
+            String::new(),
+            serde_json::Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(gate.begin_unlock());
+    assert!(gate.finish_unlock(Some(fixture.unlock_key(master).unwrap())));
+    let login = |name: &str, password: &str| {
+        send(
+            "POST",
+            "/login".into(),
+            String::new(),
+            serde_json::json!({"username":name,"password":password}),
+        )
+    };
+    let cookie = |response: Response| {
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let admin = cookie(login("operator", "operator-password").await);
+    let call = |method, path: &str, json| send(method, path.into(), admin.clone(), json);
+    assert_eq!(
+        call("GET", "/admin", serde_json::Value::Null)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            "POST",
+            "/admin/users",
+            serde_json::json!({"username":"reader","password":"temporary-password"})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let list = call("GET", "/admin/users", serde_json::Value::Null).await;
+    let list: Vec<serde_json::Value> =
+        serde_json::from_slice(&to_bytes(list.into_body(), 8192).await.unwrap()).unwrap();
+    let user = list.iter().find(|u| u["username"] == "reader").unwrap();
+    let id = user["id"].as_str().unwrap();
+    assert_eq!(user["total_bytes"], 0);
+    assert!(user.get("encrypted_data_key").is_none());
+    let endpoint = format!("/admin/users/{id}");
+    let admin_id = list.iter().find(|u| u["current"] == true).unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        call(
+            "PATCH",
+            &format!("/admin/users/{admin_id}"),
+            serde_json::json!({"role":"user"})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let restricted = cookie(login("reader", "temporary-password").await);
+    let reader = cookie(
+        send(
+            "POST",
+            "/change-password".into(),
+            restricted,
+            serde_json::json!({"password":"personal-password","confirmation":"personal-password"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        send(
+            "GET",
+            "/admin/users".into(),
+            reader.clone(),
+            serde_json::Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let file_id = Uuid::new_v4();
+    assert_eq!(
+        request(
+            app.clone(),
+            "PUT",
+            &format!("/files/{file_id}"),
+            &reader,
+            None,
+            Body::from("owned")
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
+    let stats = call("GET", "/admin/users", serde_json::Value::Null).await;
+    let stats: Vec<serde_json::Value> =
+        serde_json::from_slice(&to_bytes(stats.into_body(), 8192).await.unwrap()).unwrap();
+    let stats = stats.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(stats["file_count"], 1);
+    assert_eq!(stats["total_bytes"], 5);
+    assert_eq!(
+        call(
+            "PUT",
+            &format!("{endpoint}/name"),
+            serde_json::json!({"username":"renamed"})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call("PATCH", &endpoint, serde_json::json!({"active":false}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send("GET", "/files".into(), reader, serde_json::Value::Null)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        login("renamed", "personal-password").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call("PATCH", &endpoint, serde_json::json!({"active":true}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            "PATCH",
+            &endpoint,
+            serde_json::json!({"password":"replacement-password"})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        login("renamed", "personal-password").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            "DELETE",
+            &endpoint,
+            serde_json::json!({"username":"renamed"})
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        login("renamed", "replacement-password").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(fs::read_dir(data.join("rfs2-blobs")).unwrap().count(), 0);
+    let key = fixture.unlock_key(master).unwrap();
+    let survivor = files
+        .create_account(
+            &key,
+            "survivor".into(),
+            String::new(),
+            crate::domain::UserRole::User,
+        )
+        .unwrap();
+    let mut interrupted = files
+        .create_account(
+            &key,
+            "interrupted".into(),
+            String::new(),
+            crate::domain::UserRole::User,
+        )
+        .unwrap();
+    let keep = Uuid::new_v4();
+    for (owner, id) in [(&survivor.id, keep), (&interrupted.id, Uuid::new_v4())] {
+        files
+            .begin_upload(&key, owner, id)
+            .unwrap()
+            .finish(|| false)
+            .unwrap();
+    }
+    interrupted.active = false;
+    interrupted.deletion_pending = true;
+    fixture.accounts().update_account(&mut interrupted).unwrap();
+    assert!(gate.close(false).await.unwrap());
+    drop(app);
+    drop(files);
+    drop(fixture);
+    let (reopened, fixture) = Files::start(Fixture::open_runtime(&data).unwrap(), false).unwrap();
+    assert!(
+        fixture
+            .accounts()
+            .get_user(&interrupted.id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reopened
+            .open_file(&key, &survivor.id, keep)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fs::read_dir(data.join("rfs2-blobs")).unwrap().count(), 1);
+    drop(reopened);
+    drop(fixture);
+    fs::remove_dir_all(root).unwrap();
+}

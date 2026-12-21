@@ -2,7 +2,7 @@ use crate::domain::{FolderMetadata, UserAccount};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
-const USERNAMES: TableDefinition<&str, &str> = TableDefinition::new("usernames");
+pub(crate) const USERNAMES: TableDefinition<&str, &str> = TableDefinition::new("usernames");
 pub(crate) const FOLDERS: TableDefinition<&str, &str> = TableDefinition::new("folders");
 
 pub struct MetadataStore<'a> {

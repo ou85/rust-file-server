@@ -5,12 +5,12 @@ use error::{ApiError, ApiResult};
     dead_code,
     reason = "Reusable administration policies for RFS2 GUI integration"
 )]
-mod admin;
+pub(crate) mod admin;
 #[allow(
     dead_code,
     reason = "Reusable browser error rendering for RFS2 GUI integration"
 )]
-mod error;
+pub(crate) mod error;
 #[allow(dead_code, reason = "Reusable GUI rendering and input validation")]
 pub(crate) mod gui;
 

@@ -1,7 +1,7 @@
 use super::error::{ApiError, ApiResult};
 use crate::domain::{UserAccount, UserRole, UserUpdate};
 
-fn editable(user: &UserAccount) -> ApiResult<()> {
+pub(crate) fn editable(user: &UserAccount) -> ApiResult<()> {
     if user.deletion_pending {
         return Err(ApiError::Conflict("Account deletion is pending"));
     }
@@ -27,7 +27,7 @@ fn protect_admin(users: &[UserAccount], user: &UserAccount) -> ApiResult<()> {
 }
 
 // Password updates carry a PHC hash prepared outside the account lock.
-pub(super) fn apply_update(
+pub(crate) fn apply_update(
     actor: &UserAccount,
     user: &mut UserAccount,
     users: &[UserAccount],
@@ -62,7 +62,7 @@ pub(super) fn apply_update(
     Ok(true)
 }
 
-pub(super) fn mark_deletion(
+pub(crate) fn mark_deletion(
     actor: &UserAccount,
     user: &mut UserAccount,
     users: &[UserAccount],

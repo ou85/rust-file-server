@@ -107,6 +107,16 @@ fn validate_details(
     Ok(())
 }
 
+fn require_active(tx: &WriteTransaction, owner: &str) -> Result<()> {
+    let users = tx.open_table(USERS)?;
+    let row = users.get(owner)?.ok_or("Unknown account")?;
+    let account: UserAccount = serde_json::from_str(row.value())?;
+    if !account.active || account.deletion_pending {
+        return Err("Account is inactive".into());
+    }
+    Ok(())
+}
+
 impl Files {
     pub fn edit_files(
         &self,
@@ -145,6 +155,108 @@ impl Files {
                 record.metadata = Some(details);
                 files.insert(id.as_str(), serde_json::to_string(&record)?.as_str())?;
             }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_account(
+        &self,
+        root: &SecretKey,
+        username: String,
+        password_hash: String,
+        role: crate::domain::UserRole,
+    ) -> Result<UserAccount> {
+        let state = State::load(&self.fixture.db)?;
+        let id = Uuid::new_v4();
+        let envelope = rust_file_server::rfs2_keys::wrap_user_active(
+            root,
+            &state.installation,
+            state.generation,
+            id.as_bytes(),
+            &SecretKey::generate()?,
+        )?;
+        let user = UserAccount {
+            id: id.to_string(),
+            username,
+            password_hash,
+            role,
+            active: true,
+            deletion_pending: false,
+            auth_version: 1,
+            password_change_required: true,
+            encrypted_data_key: STANDARD.encode(envelope),
+        };
+        self.accounts().create_user(&user)?;
+        Ok(user)
+    }
+
+    pub fn account_usage(&self) -> Result<std::collections::HashMap<String, (u64, u64)>> {
+        let mut usage = std::collections::HashMap::<String, (u64, u64)>::new();
+        let tx = self.fixture.db.begin_read()?;
+        for row in tx.open_table(FILES)?.iter()? {
+            let (_, row) = row?;
+            let file: Record = serde_json::from_str(row.value())?;
+            let (count, size) = usage.entry(file.owner).or_default();
+            *count += 1;
+            *size = size.saturating_add(file.size);
+        }
+        Ok(usage)
+    }
+
+    pub(crate) fn finish_account_deletion(
+        &self,
+        owner: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        let tx = self.fixture.db.begin_read()?;
+        let mut ids = Vec::new();
+        for row in tx.open_table(FILES)?.iter()? {
+            let (id, row) = row?;
+            if serde_json::from_str::<Record>(row.value())?.owner == owner {
+                ids.push(Uuid::parse_str(id.value())?);
+            }
+        }
+        drop(tx);
+        for id in ids {
+            self.delete(owner, id, &cancelled)?;
+        }
+        let tx = self.fixture.db.begin_write()?;
+        for table in [PENDING, RETIRED] {
+            for row in tx.open_table(table)?.iter()? {
+                if row?.1.value() == owner {
+                    return Err("Account deletion awaits journal recovery".into());
+                }
+            }
+        }
+        if cancelled() {
+            return Err("Account deletion cancelled".into());
+        }
+        {
+            let mut users = tx.open_table(USERS)?;
+            let user: UserAccount = {
+                let row = users.get(owner)?.ok_or("Account missing")?;
+                serde_json::from_str(row.value())?
+            };
+            if user.active || !user.deletion_pending {
+                return Err("Account is not pending deletion".into());
+            }
+            let mut folders = tx.open_table(crate::metadata::FOLDERS)?;
+            let mut ids = Vec::new();
+            for row in folders.iter()? {
+                let (id, row) = row?;
+                if serde_json::from_str::<crate::domain::FolderMetadata>(row.value())?.owner_id
+                    == owner
+                {
+                    ids.push(id.value().to_owned());
+                }
+            }
+            for id in ids {
+                folders.remove(id.as_str())?;
+            }
+            tx.open_table(crate::metadata::USERNAMES)?
+                .remove(user.username.as_str())?;
+            users.remove(owner)?;
         }
         tx.commit()?;
         Ok(())
@@ -532,6 +644,9 @@ impl Files {
         }
         let mut tx = self.fixture.db.begin_write()?;
         tx.set_durability(Durability::Immediate)?;
+        if self.production {
+            require_active(&tx, owner)?;
+        }
         let previous = tx
             .open_table(FILES)?
             .get(file_id.as_str())?
@@ -698,6 +813,9 @@ impl Upload {
         checkpoint("dir-sync")?;
         let mut tx = self.files.fixture.db.begin_write()?;
         tx.set_durability(Durability::Immediate)?;
+        if self.files.production {
+            require_active(&tx, &self.owner)?;
+        }
         {
             let mut files = tx.open_table(FILES)?;
             if files.get(self.file.as_str())?.map(|v| v.value().to_owned()) != self.previous {
