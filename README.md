@@ -208,3 +208,41 @@ cargo zigbuild --release --target aarch64-unknown-linux-musl
 GNU General Public License v3.0
 
 ***
+
+### RFS2 deployment to a separate test installation
+
+From `develop`, run `./deploy-filesrv.sh --dry-run` to build, strip and
+validate the static AArch64 MUSL binary locally. Dry-run does not open an
+SSH connection. For an authorized installation, run
+`./deploy-filesrv.sh user@host` and confirm the displayed destination.
+The script installs only `~/Apps/filesrv-rfs2/filesrv` and keeps any
+previous executable as `.filesrv.backup.*` in that directory. It verifies
+the payload SHA-256 before and after replacement. The installation stays
+separate from RFS1 and leaves configuration, data and services untouched.
+
+For the first manual start, log in as the test installation owner and
+run the following from its working directory. The `data` destination
+must be absent before initialization. Keep the existing `.env` intact
+and set `PORT=8082` in the RFS2 installation’s own `.env`. Run from that
+directory without an exported `PORT`, since the OS environment takes
+precedence. If another process already uses 8082, postpone the test until
+the port is available.
+
+```bash
+cd ~/Apps/filesrv-rfs2
+./filesrv init --data-dir "$PWD/data"
+mkdir -m 700 -- "$PWD/run"
+./filesrv --data-dir "$PWD/data" --socket "$PWD/run/control.sock"
+```
+
+The server binds to `0.0.0.0:8082` with this configuration. From another
+LAN device, open `http://<server-LAN-IP>:8082/` if the host firewall allows
+connections to that port.
+
+Initialization prompts for the master and administrator passwords on the
+terminal. Run the server command only after initialization succeeds. It
+starts Locked. To unlock it explicitly from a second terminal, run
+`~/Apps/filesrv-rfs2/filesrv unlock --socket ~/Apps/filesrv-rfs2/run/control.sock`.
+The deployment installs no systemd unit. If managing the test with
+systemd, use a distinct unit, for example `filesrv-rfs2-test.service`,
+and start or enable it only after successful manual initialization.
