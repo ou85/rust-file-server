@@ -1,97 +1,47 @@
 #!/usr/bin/env bash
-# Build and install the RFS2 test binary without managing storage or services.
+# Build and deploy the production RFS2 binary to mintpie (ARM64).
 set -Eeuo pipefail
 umask 077
 
-usage() { echo 'Usage: ./deploy-filesrv.sh [--dry-run] [user@host]'; }
+host=mint@172.21.0.212
 dry_run=false
-host=
 for arg in "$@"; do
     case "$arg" in
         --dry-run) dry_run=true ;;
-        --help|-h) usage; exit 0 ;;
-        -*) usage >&2; exit 2 ;;
-        *) [[ -z $host ]] || { usage >&2; exit 2; }; host=$arg ;;
+        --help|-h) echo 'Usage: ./deploy-filesrv.sh [--dry-run] [mint@host]'; exit 0 ;;
+        mint@*) host=$arg ;;
+        *) echo "Unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
-host=${host:-mint@172.21.0.212}
-[[ $host =~ ^([a-zA-Z0-9_.-]+@)?[a-zA-Z0-9][a-zA-Z0-9.:-]*$ ]] || { usage >&2; exit 2; }
-
-target=aarch64-unknown-linux-musl
-cd "$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
+[[ $host =~ ^mint@[a-zA-Z0-9][a-zA-Z0-9.:-]*$ ]] || exit 2
+root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+cd "$root"
 [[ $(git branch --show-current) == develop ]] || { echo 'Switch to develop first.' >&2; exit 1; }
-
-commit=$(git rev-parse --verify HEAD)
-printf 'Git commit: %s\n' "$commit"
-require_clean_tree() {
-    local status
-    status=$(git status --porcelain --untracked-files=all)
-    [[ -z $status && $(git rev-parse --verify HEAD) == "$commit" ]] || {
-        echo 'Actual deployment requires a clean working tree at the displayed commit.' >&2
-        exit 1
-    }
+if ! "$dry_run"; then
+    [[ -z $(git status --porcelain) ]] || { echo 'Commit changes before deployment.' >&2; exit 1; }
+fi
+target=aarch64-unknown-linux-musl
+for tool in cargo rustup aarch64-linux-gnu-gcc aarch64-linux-gnu-strip readelf sha256sum; do
+    command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
+done
+rustup target list --installed | grep -Fx "$target" >/dev/null || {
+    echo "Run: rustup target add $target" >&2; exit 1;
 }
-if ! "$dry_run"; then require_clean_tree; fi
 
 work=$(mktemp -d)
-socket=$work/ssh
+socket=$work/ssh.sock
 master=false
-cleanup() {
+cleanup_local() {
+    local rc=$?
+    trap - EXIT
     if "$master"; then ssh -S "$socket" -O exit "$host" >/dev/null 2>&1 || true; fi
-    rm -f -- "$work/filesrv" "$work/install.sh" "$socket"
-    rmdir -- "$work"
+    rm -rf -- "$work"
+    exit "$rc"
 }
-trap cleanup EXIT
+trap cleanup_local EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# The binary is the only payload. The remote process receives it on stdin.
-cat > "$work/install.sh" <<'REMOTE'
-set -Eeuo pipefail
-umask 077
-expected=$1
-[[ $expected =~ ^[0-9a-f]{64}$ ]]
-[[ $(uname -m) == aarch64 ]] || { echo 'Expected an AArch64 remote host.' >&2; exit 1; }
-apps=$HOME/Apps
-app=$apps/filesrv-rfs2
-for dir in "$apps" "$app"; do
-    [[ ! -L $dir ]]
-    mkdir -p -- "$dir"
-    [[ -d $dir && -O $dir && ! -L $dir ]]
-done
-cd -P -- "$app"
-exec 8<.
-flock -x 8
-[[ ! -L filesrv ]]
-[[ ! -e filesrv || -f filesrv ]]
-
-stage=$(mktemp .filesrv.new.XXXXXXXX)
-backup=
-cleanup() {
-    rm -f -- "$stage"
-    if [[ -n $backup ]]; then rm -f -- "$backup"; fi
-}
-trap cleanup EXIT
-cat > "$stage"
-printf '%s  %s\n' "$expected" "$stage" | sha256sum --check --strict
-chmod 700 "$stage"
-sync -f -- "$stage"
-
-if [[ -f filesrv ]]; then
-    backup=$(mktemp ".filesrv.backup.$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
-    install -m 700 -- filesrv "$backup"
-    sync -f -- "$backup"
-    echo "Previous binary: $PWD/$backup"
-    backup=
-fi
-mv -fT -- "$stage" filesrv
-sync -f -- .
-printf '%s  filesrv\n' "$expected" | sha256sum --check --strict
-echo "Installed $PWD/filesrv. Start the RFS2 service manually after initialization."
-REMOTE
-bash -n "$work/install.sh"
-
-# The application build uses no encryption keys or .env configuration.
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
     cargo build --locked --release --target "$target" --target-dir target
 install -m 700 -- "target/$target/release/rust-file-server" "$work/filesrv"
@@ -100,24 +50,178 @@ elf_header=$(LC_ALL=C readelf -h "$work/filesrv")
 elf_program=$(LC_ALL=C readelf -l "$work/filesrv")
 elf_dynamic=$(LC_ALL=C readelf -d "$work/filesrv")
 [[ $elf_header == *AArch64* && $elf_header == *ELF64* && $elf_program != *INTERP* && $elf_dynamic != *NEEDED* ]] || {
-    echo 'Expected a static AArch64 ELF binary.' >&2; exit 1;
+    echo 'Expected a static ARM64 ELF binary.' >&2; exit 1;
 }
-digest=$(sha256sum "$work/filesrv")
-digest=${digest%% *}
-printf '%s  %s\n' "$digest" "$work/filesrv" | sha256sum --check --strict
-printf 'SHA-256: %s\nTarget: %s:~/Apps/filesrv-rfs2/filesrv\n' "$digest" "$host"
+digest=$(sha256sum "$work/filesrv"); digest=${digest%% *}
+printf 'Commit: %s\nTarget: %s:/home/mint/Apps/filesrv/filesrv\nSHA-256: %s\n' "$(git rev-parse HEAD)" "$host" "$digest"
+ls -lh "$work/filesrv"
+
+cat > "$work/install.sh" <<'REMOTE'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+stage=$1
+expected=$2
+apps=/home/mint/Apps
+app=$apps/filesrv
+service=filesrv.service
+[[ $(id -un) == mint && $(uname -m) == aarch64 ]] || { echo 'Unexpected remote user or architecture.' >&2; exit 1; }
+[[ $stage =~ ^/home/mint/zxc/filesrv-deploy\.[a-zA-Z0-9]+$ && -d $stage && ! -L $stage && -O $stage && $expected =~ ^[a-f0-9]{64}$ ]] || exit 1
+for tool in systemctl sudo curl flock sha256sum sync; do
+    command -v "$tool" >/dev/null || { echo "Missing remote tool: $tool" >&2; exit 1; }
+done
+printf '%s  %s\n' "$expected" "$stage/filesrv" | sha256sum --check --strict
+[[ -d $apps && -O $apps && ! -L $apps ]] || exit 1
+exec 9<"$apps"
+flock -n -x 9 || { echo 'Another deployment is running.' >&2; exit 1; }
+
+# Validate the existing service; never create or edit its unit.
+[[ $(systemctl show -p User --value "$service") == mint &&
+   $(systemctl show -p Group --value "$service") == mint &&
+   $(systemctl show -p WorkingDirectory --value "$service") == "$app" &&
+   $(systemctl show -p ExecStart --value "$service") == *"path=$app/filesrv ;"* ]] || {
+    echo 'Unexpected filesrv.service configuration; refusing deployment.' >&2; exit 1;
+}
+[[ ! -L $app && ( ! -e $app || ( -d $app && -O $app ) ) ]] || exit 1
+if [[ -e $app/data || -L $app/data ]]; then
+    [[ -d $app/data && ! -L $app/data && -O $app/data &&
+       -f $app/data/rfs.key && ! -L $app/data/rfs.key &&
+       -f $app/data/metadata.redb && ! -L $app/data/metadata.redb &&
+       $(head -c 8 "$app/data/rfs.key") == 'RFS2KEY!' ]] || {
+        echo 'Existing storage is not an initialized RFS2 installation. Refusing to replace or delete it.' >&2; exit 1;
+    }
+    fresh=false
+else
+    fresh=true
+fi
+[[ ! -L $app/filesrv && ( ! -e $app/filesrv || -f $app/filesrv ) ]] || exit 1
+[[ ! -L $app/.env && ( ! -e $app/.env || -f $app/.env ) ]] || exit 1
+port=8080
+if [[ -f $app/.env ]]; then
+    port=$(awk -F= '/^[[:space:]]*PORT[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v}' "$app/.env")
+    [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || {
+        echo 'Expected a single numeric PORT in .env. Existing file left unchanged.' >&2; exit 1;
+    }
+fi
+if ! "$fresh" && [[ ! -f $app/.env || ! -f $app/filesrv ]]; then
+    echo 'Existing RFS2 installation is incomplete; inspect it before deployment.' >&2; exit 1
+fi
+
+# Authenticate sudo once on this SSH terminal. Subsequent sudo calls are non-interactive.
+sudo -v
+was_active=false
+if systemctl is-active --quiet "$service"; then was_active=true; fi
+candidate=
+backup=
+replaced=false
+stopped=false
+start_attempted=false
+success=false
+finish() {
+    local rc=$?
+    trap - EXIT INT TERM
+    set +e
+    [[ -z $candidate ]] || rm -f -- "$candidate"
+    if ! "$success" && "$stopped" && ! "$start_attempted" && "$was_active"; then
+        if "$replaced" && [[ -n $backup && -f $backup ]]; then
+            restore=$(mktemp "$app/.filesrv.restore.XXXXXXXX") &&
+                install -m 700 -- "$backup" "$restore" &&
+                sync -f "$restore" &&
+                mv -fT -- "$restore" "$app/filesrv" &&
+                sync -f "$app" || { echo 'Rollback failed; service left stopped.' >&2; exit 1; }
+        elif "$replaced"; then
+            echo 'No previous binary; service left stopped.' >&2; exit 1
+        fi
+        sudo -n systemctl start "$service" || echo 'Could not restart previous service.' >&2
+    fi
+    if "$success"; then
+        rm -rf -- "$stage"
+    else
+        echo "Deployment not completed. Staging retained: $stage" >&2
+        [[ -z $backup ]] || echo "Previous binary: $backup" >&2
+    fi
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+stopped=true
+sudo -n systemctl stop "$service"
+[[ $(systemctl show -p ActiveState --value "$service") == inactive ]] || { echo 'Service did not stop cleanly.' >&2; exit 1; }
+if [[ ! -d $app ]]; then mkdir -m 700 -- "$app"; fi
+if [[ ! -e $app/.env ]]; then
+    (set -o noclobber; printf 'PORT=8080\n' > "$app/.env")
+fi
+if [[ -f $app/filesrv ]]; then
+    backup_dir=/home/mint/zxc/filesrv-backups
+    [[ ! -L $backup_dir ]] || exit 1
+    mkdir -p -m 700 -- "$backup_dir"
+    [[ -d $backup_dir && -O $backup_dir && ! -L $backup_dir ]] || exit 1
+    chmod 700 -- "$backup_dir"
+    backup=$(mktemp "$backup_dir/filesrv.$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
+    install -m 700 -- "$app/filesrv" "$backup"
+    sync -f "$backup"
+    echo "Previous binary: $backup"
+fi
+
+candidate=$(mktemp "$app/.filesrv.new.XXXXXXXX")
+install -m 700 -- "$stage/filesrv" "$candidate"
+printf '%s  %s\n' "$expected" "$candidate" | sha256sum --check --strict
+sync -f "$candidate"
+mv -fT -- "$candidate" "$app/filesrv"
+replaced=true
+candidate=
+sync -f "$app"
+printf '%s  %s\n' "$expected" "$app/filesrv" | sha256sum --check --strict
+
+cd "$app"
+if "$fresh"; then
+    echo 'First installation: initialize RFS2 storage.'
+    ./filesrv init
+fi
+# Never roll back only the binary after the new process has been launched.
+start_attempted=true
+sudo -n systemctl start "$service"
+pid=$(systemctl show -p MainPID --value "$service")
+[[ $pid =~ ^[1-9][0-9]*$ ]] || { echo 'Service has no main process.' >&2; exit 1; }
+healthy=false
+for ((i=0; i<15; i++)); do
+    sleep 1
+    systemctl is-active --quiet "$service"
+    [[ $(systemctl show -p MainPID --value "$service") == "$pid" ]] || { echo 'Service restarted unexpectedly.' >&2; exit 1; }
+    if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null; then healthy=true; break; fi
+done
+"$healthy" || { echo 'Health check failed. Inspect journalctl -u filesrv.service.' >&2; exit 1; }
+echo 'Server started. Unlock storage:'
+if ! ./filesrv unlock; then
+    echo 'Server remains Locked. Retry with ./filesrv unlock on the Raspberry Pi.' >&2
+    exit 1
+fi
+curl -fsS --max-time 5 "http://127.0.0.1:$port/ready" >/dev/null
+for ((i=0; i<5; i++)); do
+    sleep 1
+    systemctl is-active --quiet "$service"
+    [[ $(systemctl show -p MainPID --value "$service") == "$pid" ]] || { echo 'Service restarted unexpectedly.' >&2; exit 1; }
+done
+sudo -n systemctl enable "$service" >/dev/null
+success=true
+printf '\nDeployment complete. PID: %s\nPort: %s\nSHA-256: %s\n' "$pid" "$port" "$expected"
+[[ -z $backup ]] || echo "Binary backup: $backup"
+REMOTE
+bash -n "$work/install.sh"
 
 if "$dry_run"; then
     echo 'Dry-run complete. No SSH connection opened.'
     exit 0
 fi
-read -r -p 'Type DEPLOY to install the verified RFS2 test binary: ' answer
+read -r -p 'Type DEPLOY to install the production RFS2 binary: ' answer
 [[ $answer == DEPLOY ]] || exit 1
-
-require_clean_tree
+for tool in ssh scp; do command -v "$tool" >/dev/null || exit 1; done
 ssh -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=no -fN -- "$host"
 master=true
-remote_script=$(cat "$work/install.sh")
-remote_script=${remote_script//\'/\'\\\'\'}
-ssh -T -o ControlMaster=no -o "ControlPath=$socket" -o BatchMode=yes -- "$host" \
-    "bash -c '$remote_script' -- $digest" < "$work/filesrv"
+options=(-o ControlMaster=no -o "ControlPath=$socket" -o BatchMode=yes)
+remote_stage=$(ssh "${options[@]}" -- "$host" 'umask 077; test -d /home/mint/zxc && mktemp -d /home/mint/zxc/filesrv-deploy.XXXXXXXX')
+[[ $remote_stage =~ ^/home/mint/zxc/filesrv-deploy\.[a-zA-Z0-9]+$ ]] || exit 1
+scp "${options[@]}" -- "$work/filesrv" "$work/install.sh" "$host:$remote_stage/"
+ssh "${options[@]}" -tt -- "$host" "bash '$remote_stage/install.sh' '$remote_stage' '$digest'"
