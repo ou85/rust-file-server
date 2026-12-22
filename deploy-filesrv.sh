@@ -108,7 +108,13 @@ if ! "$fresh" && [[ ! -f $app/.env || ! -f $app/filesrv ]]; then
 fi
 
 # Authenticate sudo once on this SSH terminal. Subsequent sudo calls are non-interactive.
-sudo -v
+printf '\n========== [2/4] SUDO AUTHENTICATION ==========\n'
+printf 'If requested, enter the Linux account password for mint.\nThis is NOT the file server master or administrator password.\n'
+if ! sudo -v; then
+    echo 'SUDO authentication failed. Initialization has not started.' >&2
+    exit 1
+fi
+printf '[ OK ] Sudo authentication complete.\n\n'
 was_active=false
 if systemctl is-active --quiet "$service"; then was_active=true; fi
 candidate=
@@ -177,8 +183,22 @@ printf '%s  %s\n' "$expected" "$app/filesrv" | sha256sum --check --strict
 
 cd "$app"
 if "$fresh"; then
-    echo 'First installation: initialize RFS2 storage.'
-    ./filesrv init
+    printf '\n========== [3/4] FIRST INSTALLATION ==========\n'
+    printf 'SSH and sudo authentication have already succeeded.\n\n'
+    printf 'Create TWO separate passwords:\n'
+    printf '  Master password: at least 16 UTF-8 bytes. Protects the encryption key.\n'
+    printf '  Administrator password: at least 8 UTF-8 bytes. Used in the web interface.\n'
+    printf 'Each new password must be entered twice. Input is hidden.\n'
+    printf 'Save the master password securely; it cannot be reset if lost.\n\n'
+    if ! ./filesrv init; then
+        printf '\n[FAIL] File server initialization failed (not SSH or sudo).\n' >&2
+        printf 'Correct the error above before retrying deployment.\n' >&2
+        exit 1
+    fi
+    printf '[ OK ] Storage initialized.\n'
+else
+    printf '\n========== [3/4] EXISTING INSTALLATION ==========\n'
+    printf '[ OK ] Initialization skipped. Existing data preserved.\n'
 fi
 # Never roll back only the binary after the new process has been launched.
 start_attempted=true
@@ -193,11 +213,15 @@ for ((i=0; i<15; i++)); do
     if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null; then healthy=true; break; fi
 done
 "$healthy" || { echo 'Health check failed. Inspect journalctl -u filesrv.service.' >&2; exit 1; }
-echo 'Server started. Unlock storage:'
+printf '\n========== [4/4] UNLOCK FILE SERVER ==========\n'
+printf '[ OK ] Server started in Locked mode.\n'
+printf 'Enter the existing MASTER password created during init.\n'
+printf 'Do NOT enter your SSH, sudo or web administrator password.\n\n'
 if ! ./filesrv unlock; then
     echo 'Server remains Locked. Retry with ./filesrv unlock on the Raspberry Pi.' >&2
     exit 1
 fi
+printf '[ OK ] Master password accepted. Storage unlocked.\n'
 curl -fsS --max-time 5 "http://127.0.0.1:$port/ready" >/dev/null
 for ((i=0; i<5; i++)); do
     sleep 1
@@ -206,8 +230,18 @@ for ((i=0; i<5; i++)); do
 done
 sudo -n systemctl enable "$service" >/dev/null
 success=true
-printf '\nDeployment complete. PID: %s\nPort: %s\nSHA-256: %s\n' "$pid" "$port" "$expected"
-[[ -z $backup ]] || echo "Binary backup: $backup"
+printf '\n============================================================\n'
+printf '  RSFS | DEPLOYMENT COMPLETE\n'
+printf '============================================================\n\n'
+printf '  [ OK ] Binary checksum verified\n'
+printf '  [ OK ] filesrv.service running\n'
+printf '  [ OK ] Storage unlocked\n'
+printf '  [ OK ] HTTP health and readiness checks passed\n'
+printf '  [ OK ] Autostart enabled\n\n'
+printf '  %-9s %s\n' 'PID:' "$pid" 'Port:' "$port" 'Binary:' "$app/filesrv" 'SHA-256:' "$expected" 'Backup:' "${backup:-No previous binary}"
+printf '\n============================================================\n'
+printf '  Server is ready to use.\n'
+printf '============================================================\n\n'
 REMOTE
 bash -n "$work/install.sh"
 
@@ -218,8 +252,15 @@ fi
 read -r -p 'Type DEPLOY to install the production RFS2 binary: ' answer
 [[ $answer == DEPLOY ]] || exit 1
 for tool in ssh scp; do command -v "$tool" >/dev/null || exit 1; done
-ssh -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=no -fN -- "$host"
+printf '\n========== [1/4] SSH AUTHENTICATION ==========\n'
+printf 'Connecting to %s. If asked, enter your Linux SSH password.\n' "$host"
+printf 'The file server installation has not started yet.\n\n'
+if ! ssh -o ControlMaster=yes -o "ControlPath=$socket" -o ControlPersist=no -fN -- "$host"; then
+    echo 'SSH authentication or connection failed. No installation was started.' >&2
+    exit 1
+fi
 master=true
+printf '[ OK ] SSH connected. Transferring files.\n\n'
 options=(-o ControlMaster=no -o "ControlPath=$socket" -o BatchMode=yes)
 remote_stage=$(ssh "${options[@]}" -- "$host" 'umask 077; test -d /home/mint/zxc && mktemp -d /home/mint/zxc/filesrv-deploy.XXXXXXXX')
 [[ $remote_stage =~ ^/home/mint/zxc/filesrv-deploy\.[a-zA-Z0-9]+$ ]] || exit 1
