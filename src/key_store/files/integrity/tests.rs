@@ -35,10 +35,10 @@ fn owners(fixture: &Fixture) -> (String, String) {
 }
 
 fn publish(files: &Arc<Files>, key: &SecretKey, owner: &str, id: Uuid, data: &[u8]) -> String {
-    let mut upload = files.begin_upload(key, owner, id).unwrap();
+    let mut upload = files.begin_upload(key, owner, id, None).unwrap();
     let name = upload.name.clone();
     upload.push(data).unwrap();
-    assert_eq!(upload.finish(|| false).unwrap(), data.len() as u64);
+    assert_eq!(upload.finish(|| false, None).unwrap(), data.len() as u64);
     name
 }
 
@@ -159,7 +159,9 @@ fn recovery_retains_unknown_corrupt_and_conflicting_objects() {
     fs::copy(blobs.join(&good), blobs.join(&orphan)).unwrap();
     fs::write(partial.join("unknown.partial"), b"unknown").unwrap();
     journal(&fixture, RETIRED, &good, &owner);
-    let blocked = files.begin_upload(&key, &other, Uuid::new_v4()).unwrap();
+    let blocked = files
+        .begin_upload(&key, &other, Uuid::new_v4(), None)
+        .unwrap();
     let blocked_name = blocked.name.clone();
     drop(blocked);
     fs::set_permissions(
@@ -167,14 +169,20 @@ fn recovery_retains_unknown_corrupt_and_conflicting_objects() {
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    let both = files.begin_upload(&key, &owner, Uuid::new_v4()).unwrap();
+    let both = files
+        .begin_upload(&key, &owner, Uuid::new_v4(), None)
+        .unwrap();
     let both_name = both.name.clone();
     drop(both);
     journal(&fixture, RETIRED, &both_name, &owner);
-    let abandoned = files.begin_upload(&key, &owner, Uuid::new_v4()).unwrap();
+    let abandoned = files
+        .begin_upload(&key, &owner, Uuid::new_v4(), None)
+        .unwrap();
     let abandoned_name = abandoned.name.clone();
     drop(abandoned);
-    let mismatch = files.begin_upload(&key, &owner, Uuid::new_v4()).unwrap();
+    let mismatch = files
+        .begin_upload(&key, &owner, Uuid::new_v4(), None)
+        .unwrap();
     let mismatch_name = mismatch.name.clone();
     drop(mismatch);
     fs::copy(blobs.join(&good), partial.join(&mismatch_name)).unwrap();
@@ -242,8 +250,8 @@ fn deletion_and_recovery_resume_after_each_durable_boundary() {
         let id = Uuid::new_v4();
         let revision = publish(&files, &key, &owner, id, b"deleted");
         let mut reader = files.open_file(&key, &owner, id).unwrap().unwrap().0;
-        assert!(!files.delete(&other, id, || false).unwrap());
-        assert!(files.delete(&owner, id, || true).is_err());
+        assert!(!files.delete(&other, id, || false, None).unwrap());
+        assert!(files.delete(&owner, id, || true, None).is_err());
         assert!(
             files
                 .delete_with(
@@ -256,7 +264,8 @@ fn deletion_and_recovery_resume_after_each_durable_boundary() {
                         } else {
                             Ok(())
                         }
-                    }
+                    },
+                    None
                 )
                 .is_err()
         );
@@ -323,7 +332,7 @@ fn killed_recovery_releases_exclusive_lock_and_retries() {
     let id = Uuid::new_v4();
     let previous = publish(&files, &key, &owner, id, b"old");
     let current = publish(&files, &key, &owner, id, b"new");
-    let active = files.begin_upload(&key, &owner, id).unwrap();
+    let active = files.begin_upload(&key, &owner, id, None).unwrap();
     let abandoned = active.name.clone();
     assert!(Fixture::open(&dir.data()).is_err());
     assert!(OfflineStore::open(&dir.data()).is_err());

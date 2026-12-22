@@ -65,14 +65,14 @@ async fn lock_waits_for_leases_and_revokes_sessions() {
         password_change_required: false,
         encrypted_data_key: String::new(),
     };
-    let session = gate.sessions.create(&user).unwrap();
+    let (session, _) = gate.sessions.create(&user).unwrap();
     let mut lease = gate.admit().unwrap();
     let copy = gate.clone();
     let lock = tokio::spawn(async move { copy.close(false).await.unwrap() });
     lease.changed().await.unwrap();
     assert_eq!(gate.phase(), Phase::Locking);
     assert!(gate.admit().is_none());
-    assert!(gate.sessions.get(&session).is_none());
+    assert!(!gate.sessions.is_live(&session));
     assert!(!lock.is_finished());
     drop(lease);
     assert!(lock.await.unwrap());

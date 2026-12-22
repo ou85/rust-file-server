@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
+    <meta name="csrf-token" content="{{CSRF_TOKEN}}">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>RSFS · Administration</title>
@@ -100,9 +101,10 @@ const confirmation = byId('confirmation');
 let selected;
 
 async function request(url, method = 'GET', data) {
-  const options = {method};
+  const options = {method, headers: {}};
+  if (method !== 'GET') options.headers['X-CSRF-Token'] = document.querySelector('meta[name="csrf-token"]').content;
   if (data) {
-    options.headers = {'Content-Type': 'application/json'};
+    options.headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(data);
   }
   const response = await fetch(url, options);
@@ -267,7 +269,7 @@ for (const cancel of document.querySelectorAll('[data-cancel]')) {
 }
 manage.onclose = () => { byId('new-password').value = ''; };
 async function logout() {
-  await fetch('/logout', {method:'POST'});
+  await request('/logout', 'POST');
   location.href = '/login';
 }
 load();

@@ -26,11 +26,11 @@ fn metadata_is_published_atomically_and_moves_keep_blob() {
     let accounts = fixture.accounts();
     let folder = accounts.ensure_root_folder(&owner).unwrap();
     let child = accounts
-        .create_folder(&owner, Some(&folder.id), "child")
+        .create_folder(&owner, Some(&folder.id), "child", None)
         .unwrap();
     let files = Arc::new(Files::open(fixture.clone()).unwrap());
     let id = Uuid::new_v4();
-    let mut upload = files.begin_upload(&key, &owner, id).unwrap();
+    let mut upload = files.begin_upload(&key, &owner, id, None).unwrap();
     upload.set_details(FileDetails {
         filename: "test.txt".into(),
         folder_id: folder.id,
@@ -46,12 +46,13 @@ fn metadata_is_published_atomically_and_moves_keep_blob() {
                     Err(io::Error::other("fault"))
                 } else {
                     Ok(())
-                }
+                },
+                None
             )
             .is_err()
     );
     assert!(files.file_details(&owner, id).unwrap().is_none());
-    let mut upload = files.begin_upload(&key, &owner, id).unwrap();
+    let mut upload = files.begin_upload(&key, &owner, id, None).unwrap();
     upload.set_details(FileDetails {
         filename: "test.txt".into(),
         folder_id: child.id.clone(),
@@ -59,11 +60,11 @@ fn metadata_is_published_atomically_and_moves_keep_blob() {
         modified_at: 1,
     });
     upload.push(b"content").unwrap();
-    upload.finish(|| false).unwrap();
-    assert!(files.delete_empty_folder(&owner, &child.id).is_err());
+    upload.finish(|| false, None).unwrap();
+    assert!(files.delete_empty_folder(&owner, &child.id, None).is_err());
     assert!(
         !files
-            .delete_empty_folder("another-owner", &child.id)
+            .delete_empty_folder("another-owner", &child.id, None)
             .unwrap()
     );
     assert!(
@@ -106,9 +107,9 @@ fn metadata_is_published_atomically_and_moves_keep_blob() {
     reader.read_block(0, &mut buffer).unwrap();
     assert_eq!(&buffer[..], b"content");
     drop(reader);
-    assert!(files.delete(&owner, id, || false).unwrap());
+    assert!(files.delete(&owner, id, || false, None).unwrap());
     assert!(files.file_details(&owner, id).unwrap().is_none());
-    assert!(files.delete_empty_folder(&owner, &child.id).unwrap());
+    assert!(files.delete_empty_folder(&owner, &child.id, None).unwrap());
     drop(files);
     drop(fixture);
     fs::remove_dir_all(root).unwrap();
@@ -136,9 +137,9 @@ fn durable_publication_checkpoints_keep_previous_revision_until_commit() {
     };
     let files = Arc::new(Files::open(fixture.clone()).unwrap());
     let id = Uuid::new_v4();
-    let mut original = files.begin_upload(&key, &owner, id).unwrap();
+    let mut original = files.begin_upload(&key, &owner, id, None).unwrap();
     original.push(b"old").unwrap();
-    original.finish(|| false).unwrap();
+    original.finish(|| false, None).unwrap();
     let mut revisions = std::collections::HashSet::new();
     for point in [
         "finished",
@@ -148,7 +149,7 @@ fn durable_publication_checkpoints_keep_previous_revision_until_commit() {
         "pre-commit",
         "post-commit",
     ] {
-        let mut upload = files.begin_upload(&key, &owner, id).unwrap();
+        let mut upload = files.begin_upload(&key, &owner, id, None).unwrap();
         assert!(revisions.insert(upload.revision));
         upload.push(b"new").unwrap();
         assert!(
@@ -161,7 +162,8 @@ fn durable_publication_checkpoints_keep_previous_revision_until_commit() {
                         } else {
                             Ok(())
                         }
-                    }
+                    },
+                    None
                 )
                 .is_err()
         );
@@ -177,14 +179,14 @@ fn durable_publication_checkpoints_keep_previous_revision_until_commit() {
             }
         );
     }
-    let mut cancelled = files.begin_upload(&key, &owner, id).unwrap();
+    let mut cancelled = files.begin_upload(&key, &owner, id, None).unwrap();
     cancelled.push(b"cancel").unwrap();
-    assert!(cancelled.finish(|| true).is_err());
-    let first = files.begin_upload(&key, &owner, id).unwrap();
-    let second = files.begin_upload(&key, &owner, id).unwrap();
+    assert!(cancelled.finish(|| true, None).is_err());
+    let first = files.begin_upload(&key, &owner, id, None).unwrap();
+    let second = files.begin_upload(&key, &owner, id, None).unwrap();
     assert_ne!(first.revision, second.revision);
-    first.finish(|| false).unwrap();
-    assert!(second.finish(|| false).is_err());
+    first.finish(|| false, None).unwrap();
+    assert!(second.finish(|| false, None).is_err());
     drop(files);
     drop(fixture);
     let reopened = Arc::new(Fixture::open(&root).unwrap());

@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="eng">
 <head>
+    <meta name="csrf-token" content="{{CSRF_TOKEN}}">
     <meta charset="UTF-8">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚙️</text></svg>">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -485,6 +486,13 @@
     </div>
 
     <script>
+        const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
+        function mutate(url, options) {
+            const headers = new Headers(options.headers);
+            headers.set('X-CSRF-Token', csrfToken);
+            return fetch(url, {...options, headers});
+        }
+
         let allFiles = [];
         const selectedIds = new Set();
         let downloadingSelection = false;
@@ -553,7 +561,7 @@
         async function renameFolder(folder) {
             const name = prompt('New folder name:', folder.name);
             if (!name || name === folder.name) return;
-            const response = await fetch(`/folders/${encodeURIComponent(folder.id)}`, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name }) });
+            const response = await mutate(`/folders/${encodeURIComponent(folder.id)}`, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name }) });
             if (!response.ok) { alert('Could not rename folder.'); return; }
             const trailFolder = folderTrail.find(item => item.id === folder.id);
             if (trailFolder) trailFolder.name = name;
@@ -562,7 +570,7 @@
 
         async function deleteFolder(folder) {
             if (!confirm(`Delete folder "${folder.name}"? Only empty folders can be deleted.`)) return;
-            const response = await fetch(`/folders/${encodeURIComponent(folder.id)}`, { method: 'DELETE' });
+            const response = await mutate(`/folders/${encodeURIComponent(folder.id)}`, { method: 'DELETE' });
             if (!response.ok) {
                 const result = await response.json().catch(() => ({}));
                 if (response.status === 400 && result.error === 'Folder is not empty') { showFolderDeleteModal(folder); return; }
@@ -591,7 +599,7 @@
             if (!pendingNonEmptyFolder) return;
             if (!document.getElementById('deleteFolderContents').checked) { closeFolderDeleteModal(); return; }
             const folder = pendingNonEmptyFolder;
-            const response = await fetch(`/folders/${encodeURIComponent(folder.id)}?recursive=true`, { method: 'DELETE' });
+            const response = await mutate(`/folders/${encodeURIComponent(folder.id)}?recursive=true`, { method: 'DELETE' });
             if (!response.ok) { alert('Could not delete folder contents.'); return; }
             selectedFolderIds.delete(folder.id);
             closeFolderDeleteModal();
@@ -602,7 +610,7 @@
             if (!selectedFolderIds.size || !confirm('Delete selected folders? Only empty folders can be deleted.')) return;
             let failed = 0;
             for (const id of [...selectedFolderIds]) {
-                const response = await fetch(`/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                const response = await mutate(`/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
                 if (response.ok) selectedFolderIds.delete(id); else failed++;
             }
             await loadFolders();
@@ -629,7 +637,7 @@
             if (!selectedIds.size) return;
             const folderId = document.getElementById('moveFolderSelect').value;
             if (!folderId || folderId === currentFolderId) return;
-            const response = await fetch('/files/move', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ ids: [...selectedIds], folder_id: folderId }) });
+            const response = await mutate('/files/move', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ ids: [...selectedIds], folder_id: folderId }) });
             if (!response.ok) { alert('Could not move selected files.'); return; }
             selectedIds.clear();
             await load(true);
@@ -665,7 +673,7 @@
             const button = document.querySelector('.folder-modal-create');
             button.disabled = true;
             try {
-                const response = await fetch('/folders', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ parent_id: currentFolderId, name }) });
+                const response = await mutate('/folders', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ parent_id: currentFolderId, name }) });
                 if (!response.ok) {
                     const result = await response.json().catch(() => ({}));
                     error.textContent = result.error || 'Could not create folder.';
@@ -798,7 +806,7 @@
             input.setSelectionRange(0, dot > 0 ? dot : file.filename.length);
             document.getElementById('fileRenameForm').onsubmit = async event => {
                 event.preventDefault();
-                const response = await fetch(`/files/${encodeURIComponent(file.id)}/rename`, {
+                const response = await mutate(`/files/${encodeURIComponent(file.id)}/rename`, {
                     method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: input.value})
                 });
                 if (!response.ok) { document.getElementById('fileRenameError').textContent = 'Could not rename file.'; return; }
@@ -815,7 +823,7 @@
             document.getElementById('fileMoveForm').onsubmit = async event => {
                 event.preventDefault();
                 if (!select.value) return;
-                const response = await fetch('/files/move', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids: [file.id], folder_id: select.value}) });
+                const response = await mutate('/files/move', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ids: [file.id], folder_id: select.value}) });
                 if (!response.ok) { document.getElementById('fileMoveError').textContent = 'Could not move file.'; return; }
                 modal.classList.remove('active'); await load(true);
             };
@@ -1062,7 +1070,7 @@
             // Stop all visual progress at the click; server cancellation runs in the background.
             renderQueue();
             try {
-                const response = await fetch(`/uploads/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+                const response = await mutate(`/uploads/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
                 if (!response.ok) throw new Error('Could not confirm cancellation');
                 const result = await response.json();
                 if (typeof result.cancelled !== 'boolean') throw new Error('Invalid cancellation response');
@@ -1231,7 +1239,7 @@
             let failedFiles = false;
             let failedFolders = 0;
             if (fileIds.length > 0) {
-                const response = await fetch('/files', {
+                const response = await mutate('/files', {
                     method: 'DELETE',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ ids: fileIds })
@@ -1239,7 +1247,7 @@
                 if (!response.ok) failedFiles = true;
             }
             for (const id of folderIds) {
-                const response = await fetch(`/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                const response = await mutate(`/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
                 if (response.ok) selectedFolderIds.delete(id); else failedFolders++;
             }
             if (!failedFiles) fileIds.forEach(id => selectedIds.delete(id));
@@ -1252,7 +1260,7 @@
         }
 
         async function performDelete(id) {
-            await fetch('/files/' + id, { method: 'DELETE' });
+            await mutate('/files/' + id, { method: 'DELETE' });
             load(true);
         }
 
@@ -1286,6 +1294,7 @@
                 xhr.open('POST', uploadPath);
                 xhr.responseType = 'json';
                 xhr.setRequestHeader('X-Upload-Id', entry.id);
+                xhr.setRequestHeader('X-CSRF-Token', csrfToken);
                 xhr.send(form);
             });
         }
@@ -1341,7 +1350,7 @@
         }
 
         async function logout() {
-            await fetch('/logout', {
+            await mutate('/logout', {
                 method: 'POST'
             });
             window.location.href = '/login';

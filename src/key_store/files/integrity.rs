@@ -407,7 +407,7 @@ impl Files {
         if files.production {
             for account in files.accounts().list_users()? {
                 if account.deletion_pending {
-                    match files.finish_account_deletion(&account.id, || false) {
+                    match files.finish_account_deletion(&account.id, || false, None) {
                         Ok(()) => report.recovered += 1,
                         Err(error) => {
                             report.io_errors += 1;

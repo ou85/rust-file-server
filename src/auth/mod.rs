@@ -4,9 +4,13 @@ use argon2::{
     password_hash::{PasswordHasher, SaltString},
 };
 use rand::Rng;
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::{sync::watch, time::Instant};
 
 pub const MIN_PASSWORD_LEN: usize = 8;
+const SESSION_IDLE: Duration = Duration::from_secs(60 * 60);
+const SESSION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[allow(
     dead_code,
@@ -50,6 +54,7 @@ pub fn verify_password(password: &str, account: &UserAccount) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct Session {
+    pub csrf_token: String,
     pub user_id: String,
     #[allow(dead_code, reason = "Retained for administrative authorization")]
     pub role: UserRole,
@@ -59,7 +64,35 @@ pub struct Session {
 }
 
 pub struct SessionStore {
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<HashMap<String, SessionEntry>>,
+    #[cfg(test)]
+    clock_offset: std::sync::atomic::AtomicU64,
+}
+
+struct SessionEntry {
+    session: Session,
+    absolute_deadline: Instant,
+    idle_deadline: Instant,
+    // Dropping the entry wakes operations waiting on this token.
+    revoked: watch::Sender<()>,
+}
+
+impl SessionEntry {
+    fn deadline(&self) -> Instant {
+        self.absolute_deadline.min(self.idle_deadline)
+    }
+}
+
+fn live_session<'a>(
+    sessions: &'a mut HashMap<String, SessionEntry>,
+    token: &str,
+    now: Instant,
+) -> Option<&'a mut SessionEntry> {
+    if now >= sessions.get(token)?.deadline() {
+        sessions.remove(token);
+        return None;
+    }
+    sessions.get_mut(token)
 }
 
 #[derive(Debug)]
@@ -76,28 +109,109 @@ impl SessionStore {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            clock_offset: Default::default(),
         }
     }
 
-    pub fn create(&self, account: &UserAccount) -> Result<String, SessionError> {
-        let mut bytes = [0u8; 32];
-        rand::rng().fill_bytes(&mut bytes);
-        let token = hex::encode(bytes);
-        self.sessions.lock().map_err(|_| SessionError)?.insert(
-            token.clone(),
-            Session {
-                user_id: account.id.clone(),
-                role: account.role,
-                auth_version: account.auth_version,
-                password_change_required: account.password_change_required,
-            },
-        );
-        Ok(token)
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now =
+            now + Duration::from_secs(self.clock_offset.load(std::sync::atomic::Ordering::Relaxed));
+        now
     }
 
-    pub fn get(&self, token: &str) -> Option<Session> {
-        self.sessions.lock().ok()?.get(token).cloned()
+    #[cfg(test)]
+    pub(crate) fn advance(&self, duration: Duration) {
+        self.clock_offset
+            .fetch_add(duration.as_secs(), std::sync::atomic::Ordering::Relaxed);
     }
+
+    pub fn create(&self, account: &UserAccount) -> Result<(String, String), SessionError> {
+        let mut bytes = [0u8; 64];
+        rand::rng().fill_bytes(&mut bytes);
+        let token = hex::encode(&bytes[..32]);
+        let csrf = hex::encode(&bytes[32..]);
+        let mut sessions = self.sessions.lock().map_err(|_| SessionError)?;
+        let now = self.now();
+        sessions.insert(
+            token.clone(),
+            SessionEntry {
+                session: Session {
+                    csrf_token: csrf.clone(),
+                    user_id: account.id.clone(),
+                    role: account.role,
+                    auth_version: account.auth_version,
+                    password_change_required: account.password_change_required,
+                },
+                absolute_deadline: now + SESSION_LIFETIME,
+                idle_deadline: now + SESSION_IDLE,
+                revoked: watch::channel(()).0,
+            },
+        );
+        Ok((token, csrf))
+    }
+
+    pub fn valid_csrf(&self, token: &str, supplied: &[u8]) -> Option<bool> {
+        let mut sessions = self.sessions.lock().ok()?;
+        let entry = live_session(&mut sessions, token, self.now())?;
+        Some(bool::from(
+            entry.session.csrf_token.as_bytes().ct_eq(supplied),
+        ))
+    }
+
+    pub fn is_live(&self, token: &str) -> bool {
+        self.sessions
+            .lock()
+            .is_ok_and(|mut sessions| live_session(&mut sessions, token, self.now()).is_some())
+    }
+
+    pub fn access(&self, token: &str) -> Option<Session> {
+        self.record_activity(token, |entry| entry.session.clone())
+    }
+
+    pub fn progress(&self, token: &str) -> bool {
+        self.record_activity(token, |_| ()).is_some()
+    }
+
+    fn record_activity<T>(&self, token: &str, read: impl FnOnce(&SessionEntry) -> T) -> Option<T> {
+        let mut sessions = self.sessions.lock().ok()?;
+        let now = self.now();
+        let entry = live_session(&mut sessions, token, now)?;
+        entry.idle_deadline = now + SESSION_IDLE;
+        Some(read(entry))
+    }
+
+    pub fn expire(&self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            let now = self.now();
+            sessions.retain(|_, entry| now < entry.deadline());
+        }
+    }
+
+    pub async fn wait_revoked(&self, token: Option<&str>) {
+        let Some(token) = token else {
+            return std::future::pending().await;
+        };
+        loop {
+            let (delay, mut revoked) = {
+                let Ok(mut sessions) = self.sessions.lock() else {
+                    return;
+                };
+                let now = self.now();
+                let Some(entry) = live_session(&mut sessions, token, now) else {
+                    return;
+                };
+                (entry.deadline() - now, entry.revoked.subscribe())
+            };
+            tokio::select! {
+                _ = revoked.changed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
     pub fn revoke_all(&self) {
         self.sessions
             .lock()
@@ -108,7 +222,7 @@ impl SessionStore {
     #[allow(dead_code, reason = "Retained for account-level session revocation")]
     pub fn revoke_user(&self, id: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.retain(|_, session| session.user_id != id);
+            sessions.retain(|_, entry| entry.session.user_id != id);
         }
     }
 
@@ -144,9 +258,46 @@ mod tests {
         assert!(verify_password("correct horse battery staple", &account));
         assert!(!verify_password("wrong password", &account));
         let sessions = SessionStore::new();
-        let token = sessions.create(&account).unwrap();
-        assert_eq!(sessions.get(&token).unwrap().auth_version, 7);
-        assert_eq!(sessions.get(&token).unwrap().user_id, "user-id");
+        let (token, _) = sessions.create(&account).unwrap();
+        assert_eq!(sessions.access(&token).unwrap().auth_version, 7);
+        assert_eq!(sessions.access(&token).unwrap().user_id, "user-id");
+    }
+
+    #[tokio::test]
+    async fn idle_expiration_removes_tokens_and_wakes_waiters() {
+        let sessions = SessionStore::new();
+        let (token, _) = sessions.create(&account()).unwrap();
+        let waiter = sessions.wait_revoked(Some(&token));
+        tokio::pin!(waiter);
+        assert!(futures::poll!(&mut waiter).is_pending());
+
+        sessions.advance(SESSION_IDLE - Duration::from_secs(60));
+        assert!(sessions.is_live(&token));
+        sessions.advance(Duration::from_secs(60));
+        sessions.expire();
+        assert!(futures::poll!(&mut waiter).is_ready());
+        assert!(!sessions.sessions.lock().unwrap().contains_key(&token));
+        assert!(sessions.access(&token).is_none());
+        assert!(!sessions.progress(&token));
+    }
+
+    #[test]
+    fn requests_and_progress_refresh_idle_only_up_to_absolute_expiration() {
+        let sessions = SessionStore::new();
+        let (token, _) = sessions.create(&account()).unwrap();
+        let interval = Duration::from_secs(59 * 60);
+        let mut elapsed = interval;
+        sessions.advance(interval);
+        assert!(sessions.access(&token).is_some());
+        while elapsed + interval < SESSION_LIFETIME {
+            sessions.advance(interval);
+            elapsed += interval;
+            assert!(sessions.progress(&token));
+        }
+        sessions.advance(SESSION_LIFETIME - elapsed);
+        assert!(!sessions.progress(&token));
+        assert!(sessions.access(&token).is_none());
+        assert!(!sessions.sessions.lock().unwrap().contains_key(&token));
     }
 
     #[test]

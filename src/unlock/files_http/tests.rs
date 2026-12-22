@@ -18,14 +18,16 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
         fixture.add_login_test_account(master, "browser-other", &hash, UserRole::User, true);
     let child = fixture
         .accounts()
-        .create_folder(&owner.id, None, "Documents")
+        .create_folder(&owner.id, None, "Documents", None)
         .unwrap();
     let other_root = crate::metadata::root_folder_id(&other.id);
     let (files, fixture) = Files::start(fixture, true).unwrap();
     let files = Arc::new(files);
     let key = fixture.unlock_key(master).unwrap();
     for (name, size) in [("zeta.txt", 1), ("alpha.txt", 2)] {
-        let mut upload = files.begin_upload(&key, &owner.id, Uuid::new_v4()).unwrap();
+        let mut upload = files
+            .begin_upload(&key, &owner.id, Uuid::new_v4(), None)
+            .unwrap();
         upload.set_details(FileDetails {
             filename: name.into(),
             folder_id: child.id.clone(),
@@ -33,18 +35,18 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
             modified_at: 2,
         });
         upload.push(&vec![b'x'; size]).unwrap();
-        upload.finish(|| false).unwrap();
+        upload.finish(|| false, None).unwrap();
     }
     let unnamed = Uuid::new_v4();
     files
-        .begin_upload(&key, &owner.id, unnamed)
+        .begin_upload(&key, &owner.id, unnamed, None)
         .unwrap()
-        .finish(|| false)
+        .finish(|| false, None)
         .unwrap();
     let gate = Arc::new(Gate::new());
     let app = runtime_router(gate.clone(), false).merge(file_routes(gate.clone(), files, false));
     assert_eq!(
-        request(app.clone(), "GET", "/files", "", None, Body::empty())
+        request(app.clone(), "GET", "/files", None, None, Body::empty())
             .await
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -52,7 +54,7 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
     assert!(gate.begin_unlock());
     assert!(gate.finish_unlock(Some(key)));
     assert_eq!(
-        request(app.clone(), "GET", "/files", "", None, Body::empty())
+        request(app.clone(), "GET", "/files", None, None, Body::empty())
             .await
             .status(),
         StatusCode::UNAUTHORIZED
@@ -61,18 +63,12 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
         app.clone(),
         "POST",
         "/login",
-        "",
+        None,
         None,
         Body::from(r#"{"username":"browser-owner","password":"synthetic-browser-password"}"#),
     )
     .await;
-    let cookie = login.headers()[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let cookie = BrowserSession::from_response(&login);
     let page = request(app.clone(), "GET", "/", &cookie, None, Body::empty()).await;
     assert!(
         std::str::from_utf8(&to_bytes(page.into_body(), 200_000).await.unwrap())
@@ -119,15 +115,17 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
         let _ = started.send(());
         Ok::<_, io::Error>(Bytes::from_static(b"--cancel-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"cancel.mp4\"\r\n\r\nunfinished"))
     }).chain(stream::pending());
-    let upload_request = Request::post(format!("/files/upload?folder_id={}", child.id))
-        .header(header::COOKIE, &cookie)
-        .header(
-            header::CONTENT_TYPE,
-            "multipart/form-data; boundary=cancel-boundary",
-        )
-        .header("X-Upload-Id", "cancel-test")
-        .body(Body::from_stream(stalled))
-        .unwrap();
+    let upload_request = browser(
+        Request::post(format!("/files/upload?folder_id={}", child.id)),
+        Some(&cookie),
+    )
+    .header(
+        header::CONTENT_TYPE,
+        "multipart/form-data; boundary=cancel-boundary",
+    )
+    .header("X-Upload-Id", "cancel-test")
+    .body(Body::from_stream(stalled))
+    .unwrap();
     let pending = tokio::spawn(app.clone().oneshot(upload_request));
     ready.await.unwrap();
     let cancelled = request(
@@ -158,8 +156,7 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
         let path = format!("/files/upload?folder_id={}&relative_path={name}", child.id);
         async move {
             let body = "--test-boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"sample.mp4\"\r\n\r\n0123456789\r\n--test-boundary--\r\n";
-            let request = Request::post(path)
-                .header(header::COOKIE, cookie)
+            let request = browser(Request::post(path), Some(&cookie))
                 .header(
                     header::CONTENT_TYPE,
                     "multipart/form-data; boundary=test-boundary",
@@ -176,8 +173,7 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
         }
     };
     let (one, two) = tokio::join!(upload("one.mp4"), upload("two.mp4"));
-    let renamed = Request::put(format!("/files/{one}/rename"))
-        .header(header::COOKIE, &cookie)
+    let renamed = browser(Request::put(format!("/files/{one}/rename")), Some(&cookie))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"name":"renamed.mp4"}"#))
         .unwrap();
@@ -185,8 +181,7 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
         app.clone().oneshot(renamed).await.unwrap().status(),
         StatusCode::NO_CONTENT
     );
-    let moved = Request::post("/files/move")
-        .header(header::COOKIE, &cookie)
+    let moved = browser(Request::post("/files/move"), Some(&cookie))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             serde_json::json!({"ids":[unnamed.to_string()],"folder_id":child.id}).to_string(),
@@ -252,23 +247,63 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
     fs::remove_dir_all(data).unwrap();
 }
 
-async fn request(
+#[derive(Clone)]
+struct BrowserSession {
+    cookie: String,
+    csrf: String,
+}
+
+impl BrowserSession {
+    fn from_response(response: &Response) -> Self {
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        Self {
+            cookie: response.headers()[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned(),
+            csrf: response.headers()[csrf::TOKEN_HEADER]
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        }
+    }
+}
+
+fn browser(
+    builder: axum::http::request::Builder,
+    session: Option<&BrowserSession>,
+) -> axum::http::request::Builder {
+    let builder = builder
+        .header(header::HOST, "localhost:3000")
+        .header(header::ORIGIN, "http://localhost:3000");
+    if let Some(session) = session {
+        builder
+            .header(header::COOKIE, &session.cookie)
+            .header(csrf::TOKEN_HEADER, &session.csrf)
+    } else {
+        builder
+    }
+}
+
+async fn request<'a>(
     app: Router,
     method: &str,
     path: &str,
-    cookie: &str,
+    cookie: impl Into<Option<&'a BrowserSession>>,
     range: Option<&str>,
     body: Body,
 ) -> Response {
-    let mut request = Request::builder()
-        .method(method)
-        .uri(path)
-        .header(header::COOKIE, cookie);
+    let mut request = browser(Request::builder().method(method).uri(path), cookie.into());
     if let Some(range) = range {
         request = request.header(header::RANGE, range);
     }
     if matches!(path, "/experimental/login" | "/login" | "/change-password") {
-        request = request.header(header::CONTENT_TYPE, "application/json");
+        request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
     }
     app.oneshot(request.body(body).unwrap()).await.unwrap()
 }
@@ -284,7 +319,7 @@ async fn ranges_parallel_transfers_and_lock_invalidate_fixture_sessions() {
     let app = router(gate.clone()).merge(routes(gate.clone(), Arc::new(files)));
     let path = format!("/experimental/files/{}", Uuid::new_v4());
     assert_eq!(
-        request(app.clone(), "PUT", &path, "", None, Body::empty())
+        request(app.clone(), "PUT", &path, None, None, Body::empty())
             .await
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -295,19 +330,13 @@ async fn ranges_parallel_transfers_and_lock_invalidate_fixture_sessions() {
         app.clone(),
         "POST",
         "/experimental/login",
-        "",
+        None,
         None,
         Body::from(r#"{"username":"synthetic-active","password":"fixture-http-password"}"#),
     )
     .await;
     assert_eq!(login.status(), StatusCode::NO_CONTENT);
-    let cookie = login.headers()[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let cookie = BrowserSession::from_response(&login);
     let input = Bytes::from(
         (0..3 * BLOCK + 3)
             .map(|i| (i % 251) as u8)
@@ -453,7 +482,7 @@ async fn production_runtime_keeps_fixture_routes_unreachable() {
         false,
     ));
     async fn status(app: &Router, method: &str, path: &str) -> StatusCode {
-        request(app.clone(), method, path, "", None, Body::empty())
+        request(app.clone(), method, path, None, None, Body::empty())
             .await
             .status()
     }
@@ -466,7 +495,7 @@ async fn production_runtime_keeps_fixture_routes_unreachable() {
         status(&app, "POST", "/login").await,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let locked = request(app.clone(), "GET", "/", "", None, Body::empty()).await;
+    let locked = request(app.clone(), "GET", "/", None, None, Body::empty()).await;
     assert_eq!(locked.status(), StatusCode::OK);
     assert!(
         std::str::from_utf8(&to_bytes(locked.into_body(), 2048).await.unwrap())
@@ -498,7 +527,7 @@ async fn production_runtime_keeps_fixture_routes_unreachable() {
         app.clone(),
         "POST",
         "/login",
-        "",
+        None,
         None,
         Body::from(r#"{"username":"synthetic-active","password":"fixture-http-password"}"#),
     )
@@ -506,7 +535,7 @@ async fn production_runtime_keeps_fixture_routes_unreachable() {
     assert_eq!(login.status(), StatusCode::NO_CONTENT);
     let header = login.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(header.contains("; Path=/;"));
-    let cookie = header.split(';').next().unwrap();
+    let cookie = &BrowserSession::from_response(&login);
     assert_eq!(
         request(app.clone(), "PUT", &path, cookie, None, Body::from("RFS2"))
             .await
@@ -550,11 +579,17 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
     let mut changing =
         fixture.add_login_test_account(master, "change-required", &hash, UserRole::User, true);
     changing.password_change_required = true;
-    fixture.accounts().update_account(&mut changing).unwrap();
+    fixture
+        .accounts()
+        .update_account(&mut changing, None)
+        .unwrap();
     let mut pending =
         fixture.add_login_test_account(master, "pending-user", &hash, UserRole::User, true);
     pending.deletion_pending = true;
-    fixture.accounts().update_account(&mut pending).unwrap();
+    fixture
+        .accounts()
+        .update_account(&mut pending, None)
+        .unwrap();
     let accounts = fixture.accounts();
     let active_account = accounts
         .get_user_by_username("synthetic-active")
@@ -562,11 +597,11 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
         .unwrap();
     assert!(
         accounts
-            .rename_user(&other_account.id, &active_account.username)
+            .rename_user(&other_account.id, &active_account.username, None)
             .is_err()
     );
     let renamed = accounts
-        .rename_user(&other_account.id, "second-user")
+        .rename_user(&other_account.id, "second-user", None)
         .unwrap()
         .unwrap();
     assert_eq!(renamed.encrypted_data_key, other_account.encrypted_data_key);
@@ -576,16 +611,16 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
     assert!(public.get("password_hash").is_none());
     let root = accounts.ensure_root_folder(&active_account.id).unwrap();
     let folder = accounts
-        .create_folder(&active_account.id, Some(&root.id), "private")
+        .create_folder(&active_account.id, Some(&root.id), "private", None)
         .unwrap();
     assert!(
         accounts
-            .create_folder(&other_account.id, Some(&folder.id), "foreign")
+            .create_folder(&other_account.id, Some(&folder.id), "foreign", None)
             .is_err()
     );
     assert!(
         accounts
-            .rename_folder(&other_account.id, &folder.id, "foreign")
+            .rename_folder(&other_account.id, &folder.id, "foreign", None)
             .is_err()
     );
     assert!(
@@ -611,7 +646,7 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
             app.clone(),
             "POST",
             "/login",
-            "",
+            None,
             None,
             Body::from(serde_json::json!({"username": username, "password": password}).to_string()),
         )
@@ -628,25 +663,19 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{username}");
         assert!(response.headers().get(header::SET_COOKIE).is_none());
     }
-    let invalid = request(app.clone(), "POST", "/login", "", None, Body::from("{")).await;
+    let invalid = request(app.clone(), "POST", "/login", None, None, Body::from("{")).await;
     assert!(invalid.status().is_client_error());
     assert!(invalid.headers().get(header::SET_COOKIE).is_none());
-    fn cookie(response: &Response) -> &str {
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        response.headers()[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
+    fn cookie(response: &Response) -> BrowserSession {
+        BrowserSession::from_response(response)
     }
     let owner_login = login(&app, "synthetic-active", password).await;
     let other_login = login(&app, "second-user", password).await;
-    let owner = cookie(&owner_login);
-    let other = cookie(&other_login);
+    let owner = &cookie(&owner_login);
+    let other = &cookie(&other_login);
 
     let forced = login(&app, "change-required", password).await;
-    let forced_cookie = cookie(&forced);
+    let forced_cookie = &cookie(&forced);
     assert_eq!(
         request(
             app.clone(),
@@ -683,7 +712,7 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
     )
     .await;
     assert_eq!(changed.status(), StatusCode::NO_CONTENT);
-    let refreshed = cookie(&changed);
+    let refreshed = &cookie(&changed);
     assert_eq!(
         request(app.clone(), "GET", "/", refreshed, None, Body::empty())
             .await
@@ -709,7 +738,7 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
         StatusCode::CREATED
     );
     for method in ["GET", "DELETE"] {
-        let anonymous = request(app.clone(), method, &path, "", None, Body::empty()).await;
+        let anonymous = request(app.clone(), method, &path, None, None, Body::empty()).await;
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
         let forbidden = request(app.clone(), method, &path, other, None, Body::empty()).await;
         assert_eq!(forbidden.status(), StatusCode::NOT_FOUND);
@@ -793,7 +822,7 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
             app.clone(),
             "GET",
             &interrupted_path,
-            cookie(&new_login),
+            &cookie(&new_login),
             None,
             Body::empty()
         )
@@ -826,14 +855,15 @@ async fn production_admin_manages_accounts_and_enforces_authorization() {
     let gate = Arc::new(Gate::new());
     let app =
         runtime_router(gate.clone(), false).merge(file_routes(gate.clone(), files.clone(), false));
-    let send = |method: &'static str, path: String, cookie: String, json: serde_json::Value| {
+    let send = |method: &'static str,
+                path: String,
+                cookie: Option<BrowserSession>,
+                json: serde_json::Value| {
         let app = app.clone();
         async move {
             app.oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header(header::COOKIE, cookie)
+                browser(Request::builder().method(method).uri(path), cookie.as_ref())
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(json.to_string()))
                     .unwrap(),
@@ -843,14 +873,9 @@ async fn production_admin_manages_accounts_and_enforces_authorization() {
         }
     };
     assert_eq!(
-        send(
-            "GET",
-            "/admin/users".into(),
-            String::new(),
-            serde_json::Value::Null
-        )
-        .await
-        .status(),
+        send("GET", "/admin/users".into(), None, serde_json::Value::Null)
+            .await
+            .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(gate.begin_unlock());
@@ -859,20 +884,11 @@ async fn production_admin_manages_accounts_and_enforces_authorization() {
         send(
             "POST",
             "/login".into(),
-            String::new(),
+            None,
             serde_json::json!({"username":name,"password":password}),
         )
     };
-    let cookie = |response: Response| {
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        response.headers()[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned()
-    };
+    let cookie = |response: Response| Some(BrowserSession::from_response(&response));
     let admin = cookie(login("operator", "operator-password").await);
     let call = |method, path: &str, json| send(method, path.into(), admin.clone(), json);
     assert_eq!(
@@ -1021,6 +1037,7 @@ async fn production_admin_manages_accounts_and_enforces_authorization() {
             "survivor".into(),
             String::new(),
             crate::domain::UserRole::User,
+            None,
         )
         .unwrap();
     let mut interrupted = files
@@ -1029,19 +1046,23 @@ async fn production_admin_manages_accounts_and_enforces_authorization() {
             "interrupted".into(),
             String::new(),
             crate::domain::UserRole::User,
+            None,
         )
         .unwrap();
     let keep = Uuid::new_v4();
     for (owner, id) in [(&survivor.id, keep), (&interrupted.id, Uuid::new_v4())] {
         files
-            .begin_upload(&key, owner, id)
+            .begin_upload(&key, owner, id, None)
             .unwrap()
-            .finish(|| false)
+            .finish(|| false, None)
             .unwrap();
     }
     interrupted.active = false;
     interrupted.deletion_pending = true;
-    fixture.accounts().update_account(&mut interrupted).unwrap();
+    fixture
+        .accounts()
+        .update_account(&mut interrupted, None)
+        .unwrap();
     assert!(gate.close(false).await.unwrap());
     drop(app);
     drop(files);
@@ -1064,4 +1085,486 @@ async fn production_admin_manages_accounts_and_enforces_authorization() {
     drop(reopened);
     drop(fixture);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stale_session_cannot_mutate_metadata_or_publish_upload() {
+    let data = std::env::temp_dir().join(format!("rfs2-revocation-{}", Uuid::new_v4()));
+    let master = b"synthetic revoked upload master";
+    crate::key_store::init_fixture(&data, master, Profile::STANDARD, None).unwrap();
+    let fixture = Fixture::open(&data).unwrap();
+    let mut owner = fixture.add_login_test_account(
+        master,
+        "revoked-owner",
+        "",
+        crate::domain::UserRole::User,
+        true,
+    );
+    let key = fixture.unlock_key(master).unwrap();
+    let (files, fixture) = Files::start(fixture, true).unwrap();
+    let files = Arc::new(files);
+    let gate = Arc::new(Gate::new());
+    assert!(gate.begin_unlock());
+    let (token, csrf) = gate.sessions.create(&owner).unwrap();
+    let session = gate.sessions.access(&token).unwrap();
+    assert!(gate.finish_unlock(Some(key)));
+    let root = gate.lifecycle.lock().unwrap().key.clone().unwrap();
+    let app = file_routes(gate.clone(), files.clone(), false);
+    let cookie = BrowserSession {
+        cookie: format!("rfs_session={token}"),
+        csrf,
+    };
+    let id = Uuid::new_v4();
+    let mutation = Mutation {
+        gate: &gate,
+        token: &token,
+        session: &session,
+    };
+    let mut upload = files
+        .begin_upload(&root, &owner.id, id, Some(&mutation))
+        .unwrap();
+    upload.push(b"must remain unpublished").unwrap();
+
+    // The account update has committed, but the HTTP revocation signal and
+    // session removal have not yet reached workers admitted under the old version.
+    owner.password_hash = "replacement hash".into();
+    fixture.accounts().update_account(&mut owner, None).unwrap();
+    assert!(gate.sessions.is_live(&token));
+    let response = app
+        .clone()
+        .oneshot(
+            browser(Request::post("/folders"), Some(&cookie))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"stale mutation"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(matches!(
+        upload
+            .finish(|| false, Some(&mutation))
+            .unwrap_err()
+            .downcast_ref::<MutationDenied>(),
+        Some(MutationDenied::Revoked)
+    ));
+    assert!(files.open_file(&root, &owner.id, id).unwrap().is_none());
+    assert!(
+        fixture
+            .accounts()
+            .list_child_folders(&owner.id, Some(&crate::metadata::root_folder_id(&owner.id)))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Logout can win after the Redb transaction has verified the current
+    // account. The publication barrier must still reject the removed token.
+    let (token, _) = gate.sessions.create(&owner).unwrap();
+    let session = gate.sessions.access(&token).unwrap();
+    let mutation = Mutation {
+        gate: &gate,
+        token: &token,
+        session: &session,
+    };
+    let id = Uuid::new_v4();
+    let mut upload = files
+        .begin_upload(&root, &owner.id, id, Some(&mutation))
+        .unwrap();
+    upload.push(b"logout before publication").unwrap();
+    let error = upload
+        .commit(
+            || false,
+            |point| {
+                if point == "pre-commit" {
+                    let _state = gate.lifecycle.lock().unwrap();
+                    gate.sessions.remove(&token);
+                }
+                Ok(())
+            },
+            Some(&mutation),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<MutationDenied>(),
+        Some(MutationDenied::Revoked)
+    ));
+    assert!(files.open_file(&root, &owner.id, id).unwrap().is_none());
+    drop((app, files, fixture));
+    fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn locking_at_upload_commit_leaves_publication_uncommitted() {
+    let data = std::env::temp_dir().join(format!("rfs2-lock-commit-{}", Uuid::new_v4()));
+    let master = b"synthetic lock publication master";
+    crate::key_store::init_fixture(&data, master, Profile::STANDARD, None).unwrap();
+    let fixture = Fixture::open(&data).unwrap();
+    let owner = fixture.add_login_test_account(
+        master,
+        "locking-owner",
+        "",
+        crate::domain::UserRole::User,
+        true,
+    );
+    let key = fixture.unlock_key(master).unwrap();
+    let (files, fixture) = Files::start(fixture, true).unwrap();
+    let files = Arc::new(files);
+    let gate = Arc::new(Gate::new());
+    assert!(gate.begin_unlock());
+    let (token, _) = gate.sessions.create(&owner).unwrap();
+    let session = gate.sessions.access(&token).unwrap();
+    assert!(gate.finish_unlock(Some(key)));
+    let root = gate.lifecycle.lock().unwrap().key.clone().unwrap();
+    let lease = gate.admit().unwrap();
+    let id = Uuid::new_v4();
+    let mut upload = files.begin_upload(&root, &owner.id, id, None).unwrap();
+    upload.push(b"must remain unpublished").unwrap();
+
+    let (entered, at_commit) = tokio::sync::oneshot::channel();
+    let entered = std::cell::Cell::new(Some(entered));
+    let (proceed, resume) = std::sync::mpsc::channel();
+    let worker_gate = gate.clone();
+    let publishing = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        let mutation = Mutation {
+            gate: &worker_gate,
+            token: &token,
+            session: &session,
+        };
+        upload
+            .commit(
+                || false,
+                |point| {
+                    if point == "pre-commit" {
+                        entered.take().unwrap().send(()).unwrap();
+                        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    Ok(())
+                },
+                Some(&mutation),
+            )
+            .unwrap_err()
+            .downcast::<MutationDenied>()
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), at_commit)
+        .await
+        .unwrap()
+        .unwrap();
+    let locking_gate = gate.clone();
+    let locking = tokio::spawn(async move { locking_gate.close(false).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate.phase() != Phase::Locking {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    proceed.send(()).unwrap();
+    assert!(matches!(*publishing.await.unwrap(), MutationDenied::Locked));
+    assert!(locking.await.unwrap());
+    assert!(files.open_file(&root, &owner.id, id).unwrap().is_none());
+    drop((files, fixture));
+    fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn transfer_progress_refreshes_sessions_and_expired_uploads_cannot_commit() {
+    let data = std::env::temp_dir().join(format!("rfs2-session-timeout-{}", Uuid::new_v4()));
+    let master = b"synthetic session timeout master";
+    crate::key_store::init_fixture(&data, master, Profile::STANDARD, None).unwrap();
+    let fixture = Fixture::open(&data).unwrap();
+    let owner = fixture.add_login_test_account(
+        master,
+        "timeout-owner",
+        "",
+        crate::domain::UserRole::User,
+        true,
+    );
+    let key = fixture.unlock_key(master).unwrap();
+    let (files, fixture) = Files::start(fixture, true).unwrap();
+    let files = Arc::new(files);
+    let gate = Arc::new(Gate::new());
+    assert!(gate.begin_unlock());
+    assert!(gate.finish_unlock(Some(key)));
+    let root = gate.lifecycle.lock().unwrap().key.clone().unwrap();
+    let app = file_routes(gate.clone(), files.clone(), false);
+    let (token, csrf) = gate.sessions.create(&owner).unwrap();
+    let cookie = BrowserSession {
+        cookie: format!("rfs_session={token}"),
+        csrf,
+    };
+    let id = Uuid::new_v4();
+    let path = format!("/files/{id}");
+    let step = Duration::from_secs(59 * 60);
+
+    let upload_gate = gate.clone();
+    let upload_body = stream::iter((0..3).map(move |_| {
+        upload_gate.sessions.advance(step);
+        Ok::<_, io::Error>(Bytes::from(vec![0; BLOCK]))
+    }));
+    let response = request(
+        app.clone(),
+        "PUT",
+        &path,
+        &cookie,
+        None,
+        Body::from_stream(upload_body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = request(app.clone(), "GET", &path, &cookie, None, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut download = response.into_body().into_data_stream();
+    for _ in 0..2 {
+        gate.sessions.advance(step);
+        assert_eq!(download.next().await.unwrap().unwrap().len(), BLOCK);
+    }
+    gate.sessions.advance(Duration::from_secs(60 * 60));
+    assert!(download.next().await.is_none());
+    assert!(!gate.sessions.is_live(&token));
+    assert_eq!(
+        request(app.clone(), "GET", &path, &cookie, None, Body::empty())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (token, _) = gate.sessions.create(&owner).unwrap();
+    let session = gate.sessions.access(&token).unwrap();
+    let mutation = Mutation {
+        gate: &gate,
+        token: &token,
+        session: &session,
+    };
+    let id = Uuid::new_v4();
+    let mut upload = files
+        .begin_upload(&root, &owner.id, id, Some(&mutation))
+        .unwrap();
+    upload.push(b"expire just before commit").unwrap();
+    let error = upload
+        .commit(
+            || false,
+            |point| {
+                if point == "pre-commit" {
+                    gate.sessions.advance(Duration::from_secs(60 * 60));
+                }
+                Ok(())
+            },
+            Some(&mutation),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<MutationDenied>(),
+        Some(MutationDenied::Revoked)
+    ));
+    assert!(files.open_file(&root, &owner.id, id).unwrap().is_none());
+    drop((download, app, files, fixture));
+    fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn login_limits_use_tcp_peer_and_separate_verification_from_file_jobs() {
+    let data = std::env::temp_dir().join(format!("rfs2-login-limits-{}", Uuid::new_v4()));
+    let master = b"synthetic login limits master";
+    crate::key_store::init_fixture(&data, master, Profile::STANDARD, None).unwrap();
+    let fixture = Fixture::open(&data).unwrap();
+    let hash = crate::auth::hash_password("correct-password").unwrap();
+    let account = fixture.add_login_test_account(
+        master,
+        "limit-user",
+        &hash,
+        crate::domain::UserRole::User,
+        true,
+    );
+    let (files, fixture) = Files::start(fixture, true).unwrap();
+    let gate = Arc::new(Gate::new());
+    assert!(gate.begin_unlock());
+    assert!(gate.finish_unlock(Some(fixture.unlock_key(master).unwrap())));
+    let files = Arc::new(files);
+    let service = Service::new(gate.clone(), files.clone(), false);
+    let peer = SocketAddr::from(([192, 0, 2, 1], 1024));
+    let request_for = |peer, forwarded| {
+        browser(Request::post("/login"), None)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", forwarded)
+            .header("forwarded", format!("for={forwarded}"))
+            .extension(ConnectInfo(peer))
+            .body(Body::from(
+                r#"{"username":"limit-user","password":"correct-password"}"#,
+            ))
+            .unwrap()
+    };
+
+    let file_slots = service
+        .permits
+        .clone()
+        .acquire_many_owned(16)
+        .await
+        .unwrap();
+    assert_eq!(
+        login(State(service.clone()), request_for(peer, "203.0.113.1"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    drop(file_slots);
+
+    let first = service
+        .login_limits
+        .verifiers
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let second = service
+        .login_limits
+        .verifiers
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    assert_eq!(
+        login(State(service.clone()), request_for(peer, "203.0.113.2"))
+            .await
+            .unwrap_err(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let (token, _) = gate.sessions.create(&account).unwrap();
+    let jar = CookieJar::new().add(axum_extra::extract::cookie::Cookie::new(
+        "rfs_session",
+        token,
+    ));
+    assert!(service.admit(Some(&jar)).is_ok());
+    drop((first, second));
+
+    let app = file_routes(gate, files, false);
+    for port in 1024..1029 {
+        let mut request = request_for(SocketAddr::new(peer.ip(), port), "203.0.113.3");
+        *request.body_mut() = Body::from(r#"{"username":"unknown-user","password":"invalid"}"#);
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let mut blocked = request_for(SocketAddr::new(peer.ip(), 1029), "203.0.113.4");
+    *blocked.body_mut() = Body::from(r#"{"username":"unknown-user","password":"invalid"}"#);
+    assert_eq!(
+        app.clone().oneshot(blocked).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let mut oversized = request_for(peer, "203.0.113.5");
+    *oversized.body_mut() =
+        Body::from_stream(stream::iter([Ok::<_, io::Error>(Bytes::from(vec![
+            b'x';
+            LOGIN_BODY_LIMIT
+                + 1
+        ]))]));
+    assert_eq!(
+        app.clone().oneshot(oversized).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    let mut no_peer = request_for(peer, "203.0.113.6");
+    no_peer.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
+    assert_eq!(
+        app.oneshot(no_peer).await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    drop((service, fixture));
+    fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn login_body_deadline_rejects_stalled_reads() {
+    let request = Request::post("/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(stream::pending::<
+            std::result::Result<Bytes, io::Error>,
+        >()))
+        .unwrap();
+    assert_eq!(
+        read_login(request, Duration::ZERO).await.err(),
+        Some(StatusCode::REQUEST_TIMEOUT)
+    );
+}
+
+#[tokio::test]
+async fn csrf_is_session_bound_and_rejects_uploads_before_polling_the_body() {
+    let data = std::env::temp_dir().join(format!("rfs2-csrf-{}", Uuid::new_v4()));
+    let master = b"synthetic csrf test master";
+    crate::key_store::init_fixture(&data, master, Profile::STANDARD, None).unwrap();
+    let fixture = Fixture::open(&data).unwrap();
+    let owner = fixture.add_login_test_account(
+        master,
+        "csrf-owner",
+        "",
+        crate::domain::UserRole::User,
+        true,
+    );
+    let gate = Arc::new(Gate::new());
+    assert!(gate.begin_unlock());
+    assert!(gate.finish_unlock(Some(fixture.unlock_key(master).unwrap())));
+    let (files, fixture) = Files::start(fixture, true).unwrap();
+    let (token, csrf) = gate.sessions.create(&owner).unwrap();
+    let (_, other_csrf) = gate.sessions.create(&owner).unwrap();
+    let session = BrowserSession {
+        cookie: format!("rfs_session={token}"),
+        csrf,
+    };
+    let app = file_routes(gate.clone(), Arc::new(files), false);
+
+    for (path, origin, token) in [
+        ("/login", None, None),
+        ("/login", Some("https://localhost:3000"), None),
+        ("/files/upload", None, Some(session.csrf.as_str())),
+        ("/files/upload", Some("http://localhost:3000"), None),
+        (
+            "/files/upload",
+            Some("http://localhost:3000"),
+            Some(other_csrf.as_str()),
+        ),
+        (
+            "/logout",
+            Some("http://other.localhost:3000"),
+            Some(session.csrf.as_str()),
+        ),
+        (
+            "/admin/users",
+            Some("http://localhost:3000"),
+            Some(other_csrf.as_str()),
+        ),
+    ] {
+        let mut request = Request::post(path)
+            .header(header::HOST, "localhost:3000")
+            .header(header::COOKIE, &session.cookie);
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        if let Some(token) = token {
+            request = request.header(csrf::TOKEN_HEADER, token);
+        }
+        let body = Body::from_stream(stream::poll_fn(
+            |_| -> std::task::Poll<Option<std::result::Result<Bytes, io::Error>>> {
+                panic!("CSRF rejection must not poll the request body")
+            },
+        ));
+        let rejected = app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(gate.sessions.is_live(&token));
+    let page = request(app.clone(), "GET", "/", &session, None, Body::empty()).await;
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    let html = to_bytes(page.into_body(), 200_000).await.unwrap();
+    assert!(std::str::from_utf8(&html).unwrap().contains(&session.csrf));
+    let logout = request(app, "POST", "/logout", &session, None, Body::empty()).await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert!(!gate.sessions.is_live(&token));
+    drop(fixture);
+    fs::remove_dir_all(data).unwrap();
 }

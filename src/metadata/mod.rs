@@ -1,9 +1,49 @@
-use crate::domain::{FolderMetadata, UserAccount};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use crate::{
+    domain::{FolderMetadata, UserAccount},
+    unlock::{Mutation, MutationDenied},
+};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 
 const USERS: TableDefinition<&str, &str> = TableDefinition::new("users");
 pub(crate) const USERNAMES: TableDefinition<&str, &str> = TableDefinition::new("usernames");
 pub(crate) const FOLDERS: TableDefinition<&str, &str> = TableDefinition::new("folders");
+
+pub(crate) fn authorize(
+    tx: &WriteTransaction,
+    mutation: Option<&Mutation<'_>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(mutation) = mutation {
+        mutation.check_session()?;
+        let session = mutation.session;
+        let users = tx.open_table(USERS)?;
+        let row = users
+            .get(session.user_id.as_str())?
+            .ok_or(MutationDenied::Revoked)?;
+        let account: UserAccount = serde_json::from_str(row.value())?;
+        if !account.active
+            || account.deletion_pending
+            || account.role != session.role
+            || account.auth_version != session.auth_version
+            || account.password_change_required != session.password_change_required
+        {
+            return Err(MutationDenied::Revoked.into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn commit(
+    tx: WriteTransaction,
+    mutation: Option<&Mutation<'_>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match mutation {
+        Some(mutation) => mutation.commit(tx),
+        None => Ok(tx.commit()?),
+    }
+}
 
 pub struct MetadataStore<'a> {
     db: &'a Database,
@@ -24,10 +64,15 @@ impl<'a> MetadataStore<'a> {
         Ok(table.len()? as usize)
     }
 
-    pub fn create_user(&self, user: &UserAccount) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn create_user(
+        &self,
+        user: &UserAccount,
+        mutation: Option<&Mutation<'_>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = self.db.begin_write()?;
+        authorize(&transaction, mutation)?;
         insert_account(&transaction, user)?;
-        transaction.commit()?;
+        commit(transaction, mutation)?;
         Ok(())
     }
 
@@ -104,8 +149,10 @@ impl<'a> MetadataStore<'a> {
         owner_id: &str,
         parent_id: Option<&str>,
         name: &str,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<FolderMetadata, Box<dyn std::error::Error>> {
         let transaction = self.db.begin_write()?;
+        authorize(&transaction, mutation)?;
         let mut folders = transaction.open_table(FOLDERS)?;
         let parent_id = parent_id
             .map(str::to_owned)
@@ -139,7 +186,7 @@ impl<'a> MetadataStore<'a> {
         let json = serde_json::to_string(&folder)?;
         folders.insert(folder.id.as_str(), json.as_str())?;
         drop(folders);
-        transaction.commit()?;
+        commit(transaction, mutation)?;
         Ok(folder)
     }
 
@@ -148,8 +195,10 @@ impl<'a> MetadataStore<'a> {
         owner_id: &str,
         id: &str,
         name: &str,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<Option<FolderMetadata>, Box<dyn std::error::Error>> {
         let transaction = self.db.begin_write()?;
+        authorize(&transaction, mutation)?;
         let mut folders = transaction.open_table(FOLDERS)?;
         let Some(mut folder) = ({
             let value = folders.get(id)?;
@@ -182,7 +231,7 @@ impl<'a> MetadataStore<'a> {
         let json = serde_json::to_string(&folder)?;
         folders.insert(id, json.as_str())?;
         drop(folders);
-        transaction.commit()?;
+        commit(transaction, mutation)?;
         Ok(Some(folder))
     }
 
@@ -235,8 +284,10 @@ impl<'a> MetadataStore<'a> {
         &self,
         id: &str,
         username: &str,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<Option<UserAccount>, Box<dyn std::error::Error>> {
         let transaction = self.db.begin_write()?;
+        authorize(&transaction, mutation)?;
         let mut user = {
             let users = transaction.open_table(USERS)?;
             let Some(value) = users.get(id)? else {
@@ -259,12 +310,17 @@ impl<'a> MetadataStore<'a> {
             let mut users = transaction.open_table(USERS)?;
             users.insert(id, json.as_str())?;
         }
-        transaction.commit()?;
+        commit(transaction, mutation)?;
         Ok(Some(user))
     }
 
-    pub fn update_account(&self, user: &mut UserAccount) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn update_account(
+        &self,
+        user: &mut UserAccount,
+        mutation: Option<&Mutation<'_>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let transaction = self.db.begin_write()?;
+        authorize(&transaction, mutation)?;
         {
             let mut users = transaction.open_table(USERS)?;
             let previous: UserAccount = serde_json::from_str(
@@ -285,7 +341,7 @@ impl<'a> MetadataStore<'a> {
                 .ok_or("Session version exhausted")?;
             users.insert(user.id.as_str(), serde_json::to_string(user)?.as_str())?;
         }
-        transaction.commit()?;
+        commit(transaction, mutation)?;
         Ok(())
     }
 }

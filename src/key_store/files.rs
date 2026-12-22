@@ -1,5 +1,9 @@
 use super::*;
-use crate::domain::UserAccount;
+use crate::{
+    domain::UserAccount,
+    metadata::{authorize, commit},
+    unlock::Mutation,
+};
 use rust_file_server::rfs2_file::{Identity, Reader, Writer};
 use rust_file_server::rfs2_keys::{open_user, random};
 use std::sync::Arc;
@@ -124,8 +128,10 @@ impl Files {
         ids: &[Uuid],
         folder: Option<&str>,
         filename: Option<&str>,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<()> {
         let tx = self.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         {
             let mut files = tx.open_table(FILES)?;
             for id in ids {
@@ -156,7 +162,7 @@ impl Files {
                 files.insert(id.as_str(), serde_json::to_string(&record)?.as_str())?;
             }
         }
-        tx.commit()?;
+        commit(tx, mutation)?;
         Ok(())
     }
 
@@ -166,6 +172,7 @@ impl Files {
         username: String,
         password_hash: String,
         role: crate::domain::UserRole,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<UserAccount> {
         let state = State::load(&self.fixture.db)?;
         let id = Uuid::new_v4();
@@ -187,7 +194,7 @@ impl Files {
             password_change_required: true,
             encrypted_data_key: STANDARD.encode(envelope),
         };
-        self.accounts().create_user(&user)?;
+        self.accounts().create_user(&user, mutation)?;
         Ok(user)
     }
 
@@ -208,6 +215,7 @@ impl Files {
         &self,
         owner: &str,
         cancelled: impl Fn() -> bool,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<()> {
         let tx = self.fixture.db.begin_read()?;
         let mut ids = Vec::new();
@@ -219,9 +227,10 @@ impl Files {
         }
         drop(tx);
         for id in ids {
-            self.delete(owner, id, &cancelled)?;
+            self.delete(owner, id, &cancelled, mutation)?;
         }
         let tx = self.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         for table in [PENDING, RETIRED] {
             for row in tx.open_table(table)?.iter()? {
                 if row?.1.value() == owner {
@@ -258,7 +267,7 @@ impl Files {
                 .remove(user.username.as_str())?;
             users.remove(owner)?;
         }
-        tx.commit()?;
+        commit(tx, mutation)?;
         Ok(())
     }
 
@@ -347,8 +356,15 @@ impl Files {
         }
         Ok(Some((current, children, entries)))
     }
-    pub fn delete_tree(&self, owner: &str, id: &str, cancelled: impl Fn() -> bool) -> Result<bool> {
+    pub fn delete_tree(
+        &self,
+        owner: &str,
+        id: &str,
+        cancelled: impl Fn() -> bool,
+        mutation: Option<&Mutation<'_>>,
+    ) -> Result<bool> {
         let mut tx = self.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         tx.set_durability(Durability::Immediate)?;
         let mut retired = Vec::new();
         {
@@ -415,15 +431,21 @@ impl Files {
         if cancelled() {
             return Err("Deletion cancelled".into());
         }
-        tx.commit()?;
+        commit(tx, mutation)?;
         for (_, name) in retired {
             self.finish_delete(&name, owner, |_| Ok(()))?;
         }
         Ok(true)
     }
     #[allow(dead_code)]
-    pub fn delete_empty_folder(&self, owner: &str, id: &str) -> Result<bool> {
+    pub fn delete_empty_folder(
+        &self,
+        owner: &str,
+        id: &str,
+        mutation: Option<&Mutation<'_>>,
+    ) -> Result<bool> {
         let tx = self.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         {
             let mut folders = tx.open_table(crate::metadata::FOLDERS)?;
             let folder: crate::domain::FolderMetadata = match folders.get(id)? {
@@ -456,7 +478,7 @@ impl Files {
             }
             folders.remove(id)?;
         }
-        tx.commit()?;
+        commit(tx, mutation)?;
         Ok(true)
     }
     #[allow(dead_code)]
@@ -572,8 +594,10 @@ impl Files {
         id: &str,
         expected_version: u64,
         hash: &str,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<UserAccount> {
         let tx = self.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         let updated = {
             let mut users = tx.open_table(USERS)?;
             let value = users.get(id)?.ok_or("Account missing")?;
@@ -591,7 +615,7 @@ impl Files {
             users.insert(id, serde_json::to_string(&user)?.as_str())?;
             user
         };
-        tx.commit()?;
+        commit(tx, mutation)?;
         Ok(updated)
     }
 
@@ -630,6 +654,7 @@ impl Files {
         root: &SecretKey,
         owner: &str,
         file: Uuid,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<Upload> {
         let mut revision = [0; 32];
         random(&mut revision)?;
@@ -643,6 +668,7 @@ impl Files {
             }
         }
         let mut tx = self.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         tx.set_durability(Durability::Immediate)?;
         if self.production {
             require_active(&tx, owner)?;
@@ -668,7 +694,7 @@ impl Files {
         {
             return Err("File revision collision".into());
         }
-        tx.commit()?;
+        commit(tx, mutation)?;
         let (identity, key) = self.context(root, owner, file, revision)?;
         let output = create_file(&proc_path(&self.partial).join(&name))?;
         let writer = Writer::new(output, identity, &key)?;
@@ -729,8 +755,14 @@ impl Files {
         Ok(Reader::open(input, identity, record.size, &key)?)
     }
 
-    pub fn delete(&self, owner: &str, file: Uuid, cancelled: impl Fn() -> bool) -> Result<bool> {
-        self.delete_with(owner, file, cancelled, |_| Ok(()))
+    pub fn delete(
+        &self,
+        owner: &str,
+        file: Uuid,
+        cancelled: impl Fn() -> bool,
+        mutation: Option<&Mutation<'_>>,
+    ) -> Result<bool> {
+        self.delete_with(owner, file, cancelled, |_| Ok(()), mutation)
     }
 
     fn delete_with(
@@ -739,8 +771,10 @@ impl Files {
         file: Uuid,
         cancelled: impl Fn() -> bool,
         checkpoint: impl Fn(&str) -> io::Result<()>,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<bool> {
         let mut tx = self.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         tx.set_durability(Durability::Immediate)?;
         let name = {
             let mut files = tx.open_table(FILES)?;
@@ -768,7 +802,7 @@ impl Files {
             files.remove(id.as_str())?;
             name
         };
-        tx.commit()?;
+        commit(tx, mutation)?;
         checkpoint("tombstone")?;
         self.finish_delete(&name, owner, checkpoint)?;
         Ok(true)
@@ -787,14 +821,19 @@ impl Upload {
     pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.writer.push(bytes)
     }
-    pub fn finish(self, cancelled: impl Fn() -> bool) -> Result<u64> {
-        self.commit(cancelled, |_| Ok(()))
+    pub fn finish(
+        self,
+        cancelled: impl Fn() -> bool,
+        mutation: Option<&Mutation<'_>>,
+    ) -> Result<u64> {
+        self.commit(cancelled, |_| Ok(()), mutation)
     }
 
-    fn commit(
+    pub(crate) fn commit(
         self,
         cancelled: impl Fn() -> bool,
         checkpoint: impl Fn(&str) -> io::Result<()>,
+        mutation: Option<&Mutation<'_>>,
     ) -> Result<u64> {
         let (output, size) = self.writer.finish()?;
         checkpoint("finished")?;
@@ -812,6 +851,7 @@ impl Upload {
         self.files.partial.sync_all()?;
         checkpoint("dir-sync")?;
         let mut tx = self.files.fixture.db.begin_write()?;
+        authorize(&tx, mutation)?;
         tx.set_durability(Durability::Immediate)?;
         if self.files.production {
             require_active(&tx, &self.owner)?;
@@ -872,7 +912,7 @@ impl Upload {
             }
         }
         checkpoint("pre-commit")?;
-        tx.commit()?;
+        commit(tx, mutation)?;
         checkpoint("post-commit")?;
         Ok(size)
     }

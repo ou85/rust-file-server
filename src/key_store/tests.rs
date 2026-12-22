@@ -257,7 +257,7 @@ impl Fixture {
             password_change_required: false,
             encrypted_data_key: STANDARD.encode(envelope),
         };
-        self.accounts().create_user(&user).unwrap();
+        self.accounts().create_user(&user, None).unwrap();
         user
     }
 }

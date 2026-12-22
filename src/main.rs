@@ -154,7 +154,7 @@ fn reset_account_password(
     }
     user.password_hash = auth::hash_password(password)?;
     user.password_change_required = false;
-    store.update_account(user)
+    store.update_account(user, None)
 }
 
 #[cfg(test)]
@@ -210,9 +210,9 @@ mod recovery_tests {
             .unwrap();
         let id = uuid::Uuid::new_v4();
         let key = fixture.unlock_key(master).unwrap();
-        let mut upload = files.begin_upload(&key, &account.id, id).unwrap();
+        let mut upload = files.begin_upload(&key, &account.id, id, None).unwrap();
         upload.push(b"RFS2 account recovery fixture").unwrap();
-        upload.finish(|| false).unwrap();
+        upload.finish(|| false, None).unwrap();
         let (blob, before) = {
             let blob = std::fs::read_dir(dir.join("rfs2-blobs"))
                 .unwrap()

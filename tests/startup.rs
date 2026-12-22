@@ -277,6 +277,20 @@ fn terminal_and_service_startup_use_application_directory() {
         assert!(terminal.process.wait().success());
     }
     readiness(port, 204);
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let login = format!(r#"{{"username":"operator","password":"{ADMIN}"}}"#);
+    write!(
+        stream,
+        "POST /login HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{login}",
+        login.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 204 "), "{response}");
     assert!(command(&executable).arg("lock").status().unwrap().success());
     readiness(port, 503);
     // The child is still ours and has not been reaped, so the PID cannot be reused.

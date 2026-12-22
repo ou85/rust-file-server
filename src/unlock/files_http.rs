@@ -7,7 +7,7 @@ use crate::{
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query},
     http::{HeaderMap, HeaderValue, header},
     response::Html,
     routing::{get, post, put},
@@ -15,9 +15,17 @@ use axum::{
 use axum_extra::extract::CookieJar;
 use futures::{StreamExt, stream};
 use rust_file_server::rfs2_file::{BLOCK, Reader};
+use std::net::SocketAddr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+mod csrf;
+mod login_limits;
+use login_limits::LoginLimits;
+
+const LOGIN_BODY_LIMIT: usize = 8192;
+const LOGIN_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct Service {
@@ -27,29 +35,70 @@ struct Service {
     gate: Arc<Gate>,
     files: Arc<Files>,
     permits: Arc<Semaphore>,
+    login_limits: Arc<LoginLimits>,
     cookie_name: &'static str,
     cookie_path: &'static str,
 }
 
 struct Job {
     root: Arc<SecretKey>,
+    gate: Arc<Gate>,
+    credential: Option<(String, crate::auth::Session)>,
     cancelled: watch::Receiver<()>,
     account_cancelled: Option<watch::Receiver<()>>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Job {
-    fn cancelled(&self) -> bool {
-        self.cancelled.has_changed().unwrap_or(true)
+    fn mutation(&self) -> Mutation<'_> {
+        let (token, session) = self.credential.as_ref().expect("authenticated job");
+        Mutation {
+            gate: &self.gate,
+            token,
+            session,
+        }
+    }
+
+    fn check(&self) -> HttpResult<()> {
+        if self.cancelled.has_changed().unwrap_or(true)
             || self
                 .account_cancelled
                 .as_ref()
                 .is_some_and(|signal| signal.has_changed().unwrap_or(true))
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if self
+            .token()
+            .is_some_and(|token| !self.gate.sessions.is_live(token))
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
     }
 
-    async fn wait_cancelled(&self) {
+    fn cancelled(&self) -> bool {
+        self.check().is_err()
+    }
+
+    fn token(&self) -> Option<&str> {
+        self.credential.as_ref().map(|(token, _)| token.as_str())
+    }
+
+    fn upload_progress(&self, bytes: &[u8]) -> HttpResult<()> {
+        if !bytes.is_empty() && !self.gate.sessions.progress(self.mutation().token) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+
+    async fn wait_cancelled(&self) -> StatusCode {
         let mut global = self.cancelled.clone();
-        wait_for_cancel(&mut global, self.account_cancelled.clone()).await
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut global, self.account_cancelled.clone()) => StatusCode::SERVICE_UNAVAILABLE,
+            _ = self.gate.sessions.wait_revoked(self.token()) => StatusCode::UNAUTHORIZED,
+        }
     }
 }
 
@@ -68,7 +117,38 @@ fn internal(error: impl std::fmt::Display) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+fn mutation_status(error: &(dyn Error + 'static)) -> Option<StatusCode> {
+    error
+        .downcast_ref::<MutationDenied>()
+        .map(|denied| match denied {
+            MutationDenied::Revoked => StatusCode::UNAUTHORIZED,
+            MutationDenied::Locked => StatusCode::SERVICE_UNAVAILABLE,
+        })
+}
+
+fn mutation_error(error: Box<dyn Error>) -> StatusCode {
+    mutation_status(&*error).unwrap_or_else(|| internal(error))
+}
+
 impl Service {
+    fn new(gate: Arc<Gate>, files: Arc<Files>, experimental: bool) -> Self {
+        Self {
+            account_lock: Arc::default(),
+            account_operations: Arc::default(),
+            uploads: Arc::default(),
+            gate,
+            files,
+            cookie_name: if experimental {
+                "rfs2_session"
+            } else {
+                "rfs_session"
+            },
+            cookie_path: if experimental { "/experimental" } else { "/" },
+            permits: Arc::new(Semaphore::new(16)),
+            login_limits: Arc::default(),
+        }
+    }
+
     fn admit(
         &self,
         jar: Option<&CookieJar>,
@@ -79,11 +159,16 @@ impl Service {
             .as_ref()
             .filter(|_| state.phase == Phase::Unlocked)
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let owner = match jar {
+        let credential = match jar {
             Some(jar) => {
-                let session = jar
+                let token = jar
                     .get(self.cookie_name)
-                    .and_then(|cookie| self.gate.sessions.get(cookie.value()))
+                    .ok_or(StatusCode::UNAUTHORIZED)?
+                    .value();
+                let session = self
+                    .gate
+                    .sessions
+                    .access(token)
                     .ok_or(StatusCode::UNAUTHORIZED)?;
                 if session.role != crate::domain::UserRole::User {
                     return Err(StatusCode::FORBIDDEN);
@@ -91,10 +176,13 @@ impl Service {
                 if session.password_change_required {
                     return Err(StatusCode::FORBIDDEN);
                 }
-                Some(session.user_id)
+                Some((token.to_owned(), session))
             }
             None => None,
         };
+        let owner = credential
+            .as_ref()
+            .map(|(_, session)| session.user_id.clone());
         let permit = self
             .permits
             .clone()
@@ -103,6 +191,8 @@ impl Service {
         Ok((
             Arc::new(Job {
                 root: root.clone(),
+                gate: self.gate.clone(),
+                credential,
                 cancelled: state.operations.subscribe(),
                 account_cancelled: owner.as_ref().map(|id| {
                     self.account_operations
@@ -126,13 +216,17 @@ fn routes(gate: Arc<Gate>, files: Arc<Files>) -> Router {
 }
 
 pub(super) fn file_routes(gate: Arc<Gate>, files: Arc<Files>, experimental: bool) -> Router {
+    let service = Service::new(gate, files, experimental);
     let (login_path, file_path) = if experimental {
         ("/experimental/login", "/experimental/files/{id}")
     } else {
         ("/login", "/files/{id}")
     };
     Router::new()
-        .route(login_path, post(login))
+        .route(
+            login_path,
+            post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
+        )
         .merge(if experimental {
             Router::new()
         } else {
@@ -161,21 +255,12 @@ pub(super) fn file_routes(gate: Arc<Gate>, files: Arc<Files>, experimental: bool
                 .route("/logout", post(logout))
         })
         .route(file_path, get(download).merge(put(upload)).delete(delete))
+        .route_layer(middleware::from_fn_with_state(
+            service.clone(),
+            csrf::protect,
+        ))
         .layer(DefaultBodyLimit::max(8192))
-        .with_state(Service {
-            account_lock: Arc::default(),
-            account_operations: Arc::default(),
-            uploads: Arc::default(),
-            gate,
-            files,
-            cookie_name: if experimental {
-                "rfs2_session"
-            } else {
-                "rfs_session"
-            },
-            cookie_path: if experimental { "/experimental" } else { "/" },
-            permits: Arc::new(Semaphore::new(16)),
-        })
+        .with_state(service)
 }
 
 async fn icon(
@@ -191,7 +276,7 @@ async fn icon(
 
 fn session(service: &Service, jar: &CookieJar) -> Option<crate::auth::Session> {
     jar.get(service.cookie_name)
-        .and_then(|cookie| service.gate.sessions.get(cookie.value()))
+        .and_then(|cookie| service.gate.sessions.access(cookie.value()))
 }
 
 async fn home(State(service): State<Service>, jar: CookieJar) -> Response {
@@ -204,7 +289,7 @@ async fn home(State(service): State<Service>, jar: CookieJar) -> Response {
             axum::response::Redirect::to("/change-password").into_response()
         }
         Some(session) if session.role == crate::domain::UserRole::User => {
-            Html(include_str!("../../assets/ui.html")).into_response()
+            csrf::page(include_str!("../../assets/ui.html"), &session.csrf_token)
         }
         Some(_) => axum::response::Redirect::to("/admin").into_response(),
     }
@@ -234,9 +319,7 @@ async fn browse(
     let files = service.files.clone();
     tokio::task::spawn_blocking(move || {
         let result = files.browse(&owner, folder.as_deref()).map_err(internal)?;
-        if job.cancelled() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
+        job.check()?;
         result.ok_or(StatusCode::NOT_FOUND)
     })
     .await
@@ -318,9 +401,10 @@ async fn change_password_page(State(service): State<Service>, jar: CookieJar) ->
         return locked_page();
     }
     match session(&service, &jar) {
-        Some(session) if session.password_change_required => {
-            Html(include_str!("../../assets/change_password.html")).into_response()
-        }
+        Some(session) if session.password_change_required => csrf::page(
+            include_str!("../../assets/change_password.html"),
+            &session.csrf_token,
+        ),
         Some(_) => axum::response::Redirect::to("/").into_response(),
         None => axum::response::Redirect::to("/login").into_response(),
     }
@@ -332,6 +416,7 @@ fn locked_page() -> Response {
 
 async fn logout(State(service): State<Service>, jar: CookieJar) -> Response {
     if let Some(cookie) = jar.get(service.cookie_name) {
+        let _state = service.gate.lifecycle.lock().unwrap();
         service.gate.sessions.remove(cookie.value());
     }
     let cookie = HeaderValue::from_str(&format!(
@@ -352,6 +437,11 @@ async fn change_password(
         .admit()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let current = session(&service, &jar).ok_or(StatusCode::UNAUTHORIZED)?;
+    let old_token = jar
+        .get(service.cookie_name)
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .value()
+        .to_owned();
     if !current.password_change_required {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -362,6 +452,7 @@ async fn change_password(
     }) = tokio::select! {
         biased;
         _ = lease.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        _ = service.gate.sessions.wait_revoked(Some(&old_token)) => return Err(StatusCode::UNAUTHORIZED),
         result = Json::<ChangePasswordRequest>::from_request(request, &()) => result.map_err(|_| StatusCode::BAD_REQUEST)?,
     };
     let password = Zeroizing::new(password);
@@ -376,23 +467,27 @@ async fn change_password(
     .map_err(internal)?
     .map_err(internal)?;
     let worker = service.clone();
-    let old_token = jar
-        .get(service.cookie_name)
-        .ok_or(StatusCode::UNAUTHORIZED)?
-        .value()
-        .to_owned();
-    let token = tokio::task::spawn_blocking(move || {
+    let issued = tokio::task::spawn_blocking(move || {
         let _accounts = worker.account_lock.lock().unwrap();
         if lease.has_changed().unwrap_or(true) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if worker.gate.sessions.get(&old_token).is_none() {
+        if !worker.gate.sessions.is_live(&old_token) {
             return Err(StatusCode::UNAUTHORIZED);
         }
         let updated = worker
             .files
-            .change_password(&current.user_id, current.auth_version, &hash)
-            .map_err(internal)?;
+            .change_password(
+                &current.user_id,
+                current.auth_version,
+                &hash,
+                Some(&Mutation {
+                    gate: &worker.gate,
+                    token: &old_token,
+                    session: &current,
+                }),
+            )
+            .map_err(mutation_error)?;
         let state = worker.gate.lifecycle.lock().unwrap();
         if state.phase != Phase::Unlocked || lease.has_changed().unwrap_or(true) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -402,30 +497,86 @@ async fn change_password(
     })
     .await
     .map_err(internal)??;
+    session_response(&service, issued)
+}
+
+fn session_response(service: &Service, (token, csrf): (String, String)) -> HttpResult<Response> {
     let cookie = HeaderValue::from_str(&format!(
-        "{}={token}; Path=/; HttpOnly; SameSite=Strict",
-        service.cookie_name
+        "{}={token}; Path={}; HttpOnly; SameSite=Strict",
+        service.cookie_name, service.cookie_path
     ))
     .map_err(internal)?;
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+    let mut response = (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response();
+    response.headers_mut().insert(
+        csrf::TOKEN_HEADER,
+        HeaderValue::from_str(&csrf).map_err(internal)?,
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn read_login(request: Request, timeout: Duration) -> HttpResult<LoginRequest> {
+    use axum::extract::FromRequest;
+    tokio::time::timeout(timeout, Json::<LoginRequest>::from_request(request, &()))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map(|Json(input)| input)
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        })
 }
 
 async fn login(State(service): State<Service>, request: Request) -> HttpResult<Response> {
-    let (job, _, _) = service.admit(None)?;
-    use axum::extract::FromRequest;
-    let Json(LoginRequest { username, password }) = tokio::select! {
+    let mut lease = service
+        .gate
+        .admit()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
+        .0
+        .ip()
+        .to_canonical();
+    if !service.login_limits.admit_ip(ip) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let reader = service
+        .login_limits
+        .readers
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let LoginRequest { username, password } = tokio::select! {
         biased;
-        _ = job.wait_cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
-        result = Json::<LoginRequest>::from_request(request, &()) => result.map_err(|_| StatusCode::BAD_REQUEST)?,
+        _ = lease.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        result = read_login(request, LOGIN_READ_TIMEOUT) => result?,
     };
+    drop(reader);
     let password = Zeroizing::new(password);
+    if !service.login_limits.admit_username(ip, &username) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let permit = service
+        .login_limits
+        .verifiers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let worker = service.clone();
-    let token = tokio::task::spawn_blocking(move || {
-        let user = worker
-            .files
-            .login(&username, &password)
-            .map_err(internal)?
-            .ok_or(StatusCode::UNAUTHORIZED)?;
+    let issued = tokio::task::spawn_blocking(move || {
+        if lease.has_changed().unwrap_or(true) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let result = worker.files.login(&username, &password);
+        drop(password);
+        drop(permit);
+        let user = result.map_err(internal)?.ok_or(StatusCode::UNAUTHORIZED)?;
         let _accounts = worker.account_lock.lock().unwrap();
         let current = worker
             .files
@@ -437,19 +588,14 @@ async fn login(State(service): State<Service>, request: Request) -> HttpResult<R
             })
             .ok_or(StatusCode::UNAUTHORIZED)?;
         let state = worker.gate.lifecycle.lock().unwrap();
-        if state.phase != Phase::Unlocked || job.cancelled() {
+        if state.phase != Phase::Unlocked || lease.has_changed().unwrap_or(true) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         worker.gate.sessions.create(&current).map_err(internal)
     })
     .await
     .map_err(internal)??;
-    let cookie = HeaderValue::from_str(&format!(
-        "{}={token}; Path={}; HttpOnly; SameSite=Strict",
-        service.cookie_name, service.cookie_path
-    ))
-    .map_err(internal)?;
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+    session_response(&service, issued)
 }
 
 async fn upload(
@@ -466,8 +612,8 @@ async fn upload(
     let worker = job.clone();
     let mut writer = tokio::task::spawn_blocking(move || {
         let result = files
-            .begin_upload(&worker.root, &owner, id)
-            .map_err(internal);
+            .begin_upload(&worker.root, &owner, id, Some(&worker.mutation()))
+            .map_err(mutation_error);
         // Keep admission alive even if dropping the HTTP future detaches this task.
         (result, worker)
     })
@@ -477,7 +623,7 @@ async fn upload(
     loop {
         let bytes = tokio::select! {
             biased;
-            _ = job.wait_cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            status = job.wait_cancelled() => return Err(status),
             item = body.next() => match item {
                 Some(Ok(bytes)) => bytes,
                 Some(Err(_)) => return Err(StatusCode::BAD_REQUEST),
@@ -486,21 +632,18 @@ async fn upload(
         };
         let worker = job.clone();
         writer = tokio::task::spawn_blocking(move || {
-            let _worker = worker;
+            worker.check()?;
             writer.push(&bytes).map_err(internal)?;
+            worker.upload_progress(&bytes)?;
             Ok::<_, StatusCode>(writer)
         })
         .await
         .map_err(internal)??;
     }
     let size = tokio::task::spawn_blocking(move || {
-        writer.finish(|| job.cancelled()).map_err(|error| {
-            if job.cancelled() {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                internal(error)
-            }
-        })
+        writer
+            .finish(|| job.cancelled(), Some(&job.mutation()))
+            .map_err(|error| job.check().err().unwrap_or_else(|| mutation_error(error)))
     })
     .await
     .map_err(internal)??;
@@ -522,14 +665,8 @@ async fn delete(
     let deleted = tokio::task::spawn_blocking(move || {
         service
             .files
-            .delete(&owner, id, || job.cancelled())
-            .map_err(|error| {
-                if job.cancelled() {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    internal(error)
-                }
-            })
+            .delete(&owner, id, || job.cancelled(), Some(&job.mutation()))
+            .map_err(|error| job.check().err().unwrap_or_else(|| mutation_error(error)))
     })
     .await
     .map_err(internal)??;
@@ -605,9 +742,7 @@ async fn transfer(
     .await
     .map_err(internal)?
     .0?;
-    if job.cancelled() {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    job.check()?;
     let filename = filename.as_str();
     match action.as_deref() {
         Some("player") => {
@@ -652,12 +787,26 @@ async fn transfer(
     response_headers.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
     let (send, receive) = mpsc::channel(1);
     let account_cancel = job.account_cancelled.clone();
+    let token = job.mutation().token.to_owned();
+    let progress_token = token.clone();
+    let gate = job.gate.clone();
+    let progress_gate = gate.clone();
     tokio::spawn(produce(reader, job, send, start, end, id));
     let body = stream::unfold(receive, |mut rx| async {
         rx.recv().await.map(|item| (item, rx))
     })
+    .take_while(move |item| {
+        // Count bytes handed to the HTTP body, rather than prefetched bytes.
+        std::future::ready(match item {
+            Ok(bytes) if !bytes.is_empty() => progress_gate.sessions.progress(&progress_token),
+            _ => true,
+        })
+    })
     .take_until(async move {
-        wait_for_cancel(&mut body_cancel, account_cancel).await;
+        tokio::select! {
+            _ = wait_for_cancel(&mut body_cancel, account_cancel) => {}
+            _ = gate.sessions.wait_revoked(Some(&token)) => {}
+        }
     });
     Ok((status, response_headers, Body::from_stream(body)).into_response())
 }
@@ -735,7 +884,8 @@ async fn cancel_upload(
     jar: CookieJar,
     Path(id): Path<String>,
 ) -> HttpResult<Json<serde_json::Value>> {
-    let (_job, owner, _) = service.admit(Some(&jar))?;
+    let (job, owner, _) = service.admit(Some(&jar))?;
+    job.check()?;
     let cancelled = service
         .uploads
         .lock()
@@ -783,7 +933,7 @@ async fn multipart_upload(
     };
     let (id, writer) = tokio::select! {
         biased;
-        _ = job.wait_cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        status = job.wait_cancelled() => return Err(status),
         _ = cancelled.changed() => return Err(StatusCode::CONFLICT),
         result = async {
             let mut multipart = Multipart::from_request(request, &()).await.map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -800,10 +950,10 @@ async fn multipart_upload(
                     return Err(StatusCode::NOT_FOUND);
                 }
                 for name in parents.split('/').filter(|name| !name.is_empty()) {
-                    if worker.cancelled() { return Err(StatusCode::SERVICE_UNAVAILABLE); }
+                    worker.check()?;
                     let name = crate::web::gui::validate_folder_name(name).map_err(|_| StatusCode::BAD_REQUEST)?;
                     let accounts = service.files.accounts();
-                    let folder = match accounts.create_folder(&owner, Some(&folder_id), &name) {
+                    let folder = match accounts.create_folder(&owner, Some(&folder_id), &name, Some(&worker.mutation())) {
                         Ok(folder) => folder,
                         Err(error) if error.to_string() == "Folder already exists" => accounts
                             .list_child_folders(&owner, Some(&folder_id)).map_err(internal)?
@@ -813,7 +963,7 @@ async fn multipart_upload(
                     folder_id = folder.id;
                 }
                 let filename = filename.to_owned();
-                let mut writer = service.files.begin_upload(&worker.root, &owner, id).map_err(internal)?;
+                let mut writer = service.files.begin_upload(&worker.root, &owner, id, Some(&worker.mutation())).map_err(mutation_error)?;
                 let now = crate::metadata::now_secs();
                 writer.set_details(crate::key_store::files::FileDetails { filename, folder_id, created_at: now, modified_at: now });
                 Ok::<_,StatusCode>(writer)
@@ -821,8 +971,9 @@ async fn multipart_upload(
             while let Some(chunk) = field.chunk().await.map_err(|_| StatusCode::BAD_REQUEST)? {
                 let worker = job.clone();
                 writer = tokio::task::spawn_blocking(move || {
-                    let _worker = worker;
+                    worker.check()?;
                     writer.push(&chunk).map_err(internal)?;
+                    worker.upload_progress(&chunk)?;
                     Ok::<_, StatusCode>(writer)
                 }).await.map_err(internal)??;
             }
@@ -840,13 +991,9 @@ async fn multipart_upload(
         // Keep removal and cancellation ordered before committing publication.
     }
     let size = tokio::task::spawn_blocking(move || {
-        writer.finish(|| job.cancelled()).map_err(|error| {
-            if job.cancelled() {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                edit_error(error)
-            }
-        })
+        writer
+            .finish(|| job.cancelled(), Some(&job.mutation()))
+            .map_err(|error| job.check().err().unwrap_or_else(|| edit_error(error)))
     })
     .await
     .map_err(internal)??;
@@ -860,14 +1007,12 @@ async fn multipart_upload(
 async fn metadata_job<T: Send + 'static>(
     service: Service,
     jar: CookieJar,
-    work: impl FnOnce(&Files, &str) -> HttpResult<T> + Send + 'static,
+    work: impl FnOnce(&Files, &str, &Mutation<'_>) -> HttpResult<T> + Send + 'static,
 ) -> HttpResult<T> {
     let (job, owner, _) = service.admit(Some(&jar))?;
     tokio::task::spawn_blocking(move || {
-        if job.cancelled() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let result = work(&service.files, &owner.unwrap());
+        job.check()?;
+        let result = work(&service.files, &owner.unwrap(), &job.mutation());
         drop(job);
         result
     })
@@ -879,7 +1024,7 @@ async fn me(
     State(service): State<Service>,
     jar: CookieJar,
 ) -> HttpResult<Json<crate::domain::UserInfo>> {
-    metadata_job(service, jar, |files, owner| {
+    metadata_job(service, jar, |files, owner, _| {
         let user = files
             .accounts()
             .get_user(owner)
@@ -895,7 +1040,7 @@ async fn create_folder(
     jar: CookieJar,
     Json(input): Json<crate::domain::CreateFolderRequest>,
 ) -> HttpResult<impl IntoResponse> {
-    metadata_job(service, jar, move |files, owner| {
+    metadata_job(service, jar, move |files, owner, mutation| {
         let name = crate::web::gui::validate_folder_name(&input.name)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         if files
@@ -907,7 +1052,7 @@ async fn create_folder(
         }
         let folder = files
             .accounts()
-            .create_folder(owner, input.parent_id.as_deref(), &name)
+            .create_folder(owner, input.parent_id.as_deref(), &name, Some(mutation))
             .map_err(folder_error)?;
         Ok((StatusCode::CREATED, Json(folder)))
     })
@@ -915,6 +1060,9 @@ async fn create_folder(
 }
 
 fn folder_error(error: Box<dyn Error>) -> StatusCode {
+    if let Some(status) = mutation_status(&*error) {
+        return status;
+    }
     match error.to_string().as_str() {
         "Folder already exists" => StatusCode::CONFLICT,
         "Root folder cannot be renamed" | "Root folder cannot be deleted" => {
@@ -931,12 +1079,12 @@ async fn rename_folder(
     Path(id): Path<String>,
     Json(input): Json<crate::domain::RenameFolderRequest>,
 ) -> HttpResult<impl IntoResponse> {
-    metadata_job(service, jar, move |files, owner| {
+    metadata_job(service, jar, move |files, owner, mutation| {
         let name = crate::web::gui::validate_folder_name(&input.name)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         files
             .accounts()
-            .rename_folder(owner, &id, &name)
+            .rename_folder(owner, &id, &name, Some(mutation))
             .map_err(folder_error)?
             .map(Json)
             .ok_or(StatusCode::NOT_FOUND)
@@ -959,13 +1107,15 @@ async fn delete_folder(
     let (job, owner, _) = service.admit(Some(&jar))?;
     let owner = owner.unwrap();
     tokio::task::spawn_blocking(move || {
-        if job.cancelled() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
+        job.check()?;
         let result = if query.recursive {
-            service.files.delete_tree(&owner, &id, || job.cancelled())
+            service
+                .files
+                .delete_tree(&owner, &id, || job.cancelled(), Some(&job.mutation()))
         } else {
-            service.files.delete_empty_folder(&owner, &id)
+            service
+                .files
+                .delete_empty_folder(&owner, &id, Some(&job.mutation()))
         };
         match result {
             Ok(true) => Ok(StatusCode::NO_CONTENT.into_response()),
@@ -989,6 +1139,9 @@ fn file_ids(ids: Vec<String>) -> HttpResult<Vec<Uuid>> {
 }
 
 fn edit_error(error: Box<dyn Error>) -> StatusCode {
+    if let Some(status) = mutation_status(&*error) {
+        return status;
+    }
     match error.to_string().as_str() {
         "File missing" | "Folder missing" | "Invalid folder owner" => StatusCode::NOT_FOUND,
         "File name already exists" => StatusCode::CONFLICT,
@@ -1002,9 +1155,15 @@ async fn move_files(
     jar: CookieJar,
     Json(input): Json<crate::domain::MoveFilesRequest>,
 ) -> HttpResult<StatusCode> {
-    metadata_job(service, jar, move |files, owner| {
+    metadata_job(service, jar, move |files, owner, mutation| {
         files
-            .edit_files(owner, &file_ids(input.ids)?, Some(&input.folder_id), None)
+            .edit_files(
+                owner,
+                &file_ids(input.ids)?,
+                Some(&input.folder_id),
+                None,
+                Some(mutation),
+            )
             .map_err(edit_error)?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -1017,9 +1176,15 @@ async fn rename_file(
     Path(id): Path<String>,
     Json(input): Json<crate::domain::RenameFolderRequest>,
 ) -> HttpResult<StatusCode> {
-    metadata_job(service, jar, move |files, owner| {
+    metadata_job(service, jar, move |files, owner, mutation| {
         files
-            .edit_files(owner, &file_ids(vec![id])?, None, Some(&input.name))
+            .edit_files(
+                owner,
+                &file_ids(vec![id])?,
+                None,
+                Some(&input.name),
+                Some(mutation),
+            )
             .map_err(edit_error)?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -1036,13 +1201,11 @@ async fn bulk_delete(
     tokio::task::spawn_blocking(move || {
         let owner = owner.unwrap();
         for id in ids {
-            if job.cancelled() {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
+            job.check()?;
             if !service
                 .files
-                .delete(&owner, id, || job.cancelled())
-                .map_err(internal)?
+                .delete(&owner, id, || job.cancelled(), Some(&job.mutation()))
+                .map_err(|error| job.check().err().unwrap_or_else(|| mutation_error(error)))?
             {
                 return Err(StatusCode::NOT_FOUND);
             }
@@ -1057,7 +1220,7 @@ async fn storage_usage(
     State(service): State<Service>,
     jar: CookieJar,
 ) -> HttpResult<Json<serde_json::Value>> {
-    metadata_job(service, jar, |files, _| {
+    metadata_job(service, jar, |files, _, _| {
         let (total, used, available) = files.storage_usage().map_err(internal)?;
         Ok(Json(
             serde_json::json!({"total_bytes":total,"used_bytes":used,"available_bytes":available}),

@@ -1,5 +1,5 @@
 use crate::{
-    auth::SessionStore,
+    auth::{Session, SessionStore},
     key_store::{Fixture, files::Files},
 };
 use axum::{
@@ -57,6 +57,50 @@ struct Lifecycle {
 struct Gate {
     lifecycle: Mutex<Lifecycle>,
     sessions: SessionStore,
+}
+
+pub(crate) struct Mutation<'a> {
+    gate: &'a Gate,
+    token: &'a str,
+    pub(crate) session: &'a Session,
+}
+
+#[derive(Debug)]
+pub(crate) enum MutationDenied {
+    Revoked,
+    Locked,
+}
+
+impl std::fmt::Display for MutationDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Revoked => "Session authorization changed",
+            Self::Locked => "Storage is locking or locked",
+        })
+    }
+}
+
+impl Error for MutationDenied {}
+
+impl Mutation<'_> {
+    pub(crate) fn check_session(&self) -> Result<()> {
+        if !self.gate.sessions.is_live(self.token) {
+            return Err(MutationDenied::Revoked.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit(&self, tx: redb::WriteTransaction) -> Result<()> {
+        // The caller already owns the Redb writer. Never wait for a writer
+        // under this guard, which pairs the commit with lock and logout.
+        let state = self.gate.lifecycle.lock().unwrap();
+        if state.phase != Phase::Unlocked {
+            return Err(MutationDenied::Locked.into());
+        }
+        self.check_session()?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 impl Gate {
@@ -584,19 +628,25 @@ async fn serve(
         experimental,
     ));
     let mut http = tokio::spawn(
-        axum::serve(tcp, app)
-            .with_graceful_shutdown(async move {
-                let _ = http_stop.await;
-            })
-            .into_future(),
+        axum::serve(
+            tcp,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = http_stop.await;
+        })
+        .into_future(),
     );
     let mut http_finished = false;
+    let mut expired_sessions = tokio::time::interval(Duration::from_secs(60));
+    expired_sessions.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome: Result<()> = loop {
         tokio::select! {
             biased;
             _ = term.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
             result = &mut http => { http_finished = true; break result.map_err(Box::<dyn Error>::from).and_then(|value| value.map_err(Into::into)); }
+            _ = expired_sessions.tick() => gate.sessions.expire(),
             _ = clients.join_next(), if !clients.is_empty() => {}
             accepted = socket.listener.accept(), if clients.len() < 16 => {
                 match accepted {

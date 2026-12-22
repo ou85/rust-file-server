@@ -27,7 +27,8 @@ fn rejected(status: StatusCode) -> ApiError {
 async fn run<T: Send + 'static>(
     service: Service,
     jar: CookieJar,
-    work: impl FnOnce(&Service, &Job, UserAccount) -> Result<T> + Send + 'static,
+    serialize: bool,
+    work: impl FnOnce(&Service, &Job, UserAccount, &Mutation<'_>) -> Result<T> + Send + 'static,
 ) -> std::result::Result<T, ApiError> {
     let (job, _, _) = service.admit(None).map_err(rejected)?;
     let token = jar
@@ -36,14 +37,14 @@ async fn run<T: Send + 'static>(
         .value()
         .to_owned();
     tokio::task::spawn_blocking(move || {
-        let _accounts = service.account_lock.lock().unwrap();
+        let _accounts = serialize.then(|| service.account_lock.lock().unwrap());
         if job.cancelled() {
             return Err(rejected(StatusCode::SERVICE_UNAVAILABLE));
         }
         let session = service
             .gate
             .sessions
-            .get(&token)
+            .access(&token)
             .ok_or_else(|| rejected(StatusCode::UNAUTHORIZED))?;
         let actor = service
             .files
@@ -58,8 +59,14 @@ async fn run<T: Send + 'static>(
                     && account.auth_version == session.auth_version
             })
             .ok_or(ApiError::Forbidden)?;
-        work(&service, &job, actor).map_err(|error| match error.downcast::<ApiError>() {
+        let mutation = Mutation {
+            gate: &service.gate,
+            token: &token,
+            session: &session,
+        };
+        work(&service, &job, actor, &mutation).map_err(|error| match error.downcast::<ApiError>() {
             Ok(error) => *error,
+            Err(error) if mutation_status(&*error).is_some() => rejected(mutation_error(error)),
             Err(error) if error.to_string() == "Username already exists" => {
                 ApiError::Conflict("Username already exists")
             }
@@ -79,12 +86,12 @@ fn revoke(service: &Service, id: &str) {
 }
 
 async fn page(State(service): State<Service>, jar: CookieJar) -> Response {
-    match run(service, jar, |_, _, _| Ok(())).await {
-        Ok(()) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Html(include_str!("../../../assets/admin.html")),
-        )
-            .into_response(),
+    match run(service, jar, true, |_, _, _, mutation| {
+        Ok(mutation.session.csrf_token.clone())
+    })
+    .await
+    {
+        Ok(token) => csrf::page(include_str!("../../../assets/admin.html"), &token),
         Err(ApiError::RequestRejected {
             status: StatusCode::SERVICE_UNAVAILABLE,
             ..
@@ -97,7 +104,7 @@ async fn list(
     State(service): State<Service>,
     jar: CookieJar,
 ) -> std::result::Result<Json<Vec<serde_json::Value>>, ApiError> {
-    run(service, jar, |service, _, actor| {
+    run(service, jar, true, |service, _, actor, _| {
         let usage = service.files.account_usage()?;
         let mut result = Vec::new();
         for user in service.files.accounts().list_users()? {
@@ -126,16 +133,20 @@ async fn create(
     jar: CookieJar,
     Json(input): Json<CreateUserRequest>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    run(service, jar, move |service, job, _| {
+    run(service, jar, false, move |service, job, _, mutation| {
         crate::auth::validate_username(&input.username)
             .map_err(|e| ApiError::BadRequest(e.into()))?;
         let hash = hash(input.password)?;
         if job.cancelled() {
             return Err(rejected(StatusCode::SERVICE_UNAVAILABLE).into());
         }
-        service
-            .files
-            .create_account(&job.root, input.username, hash, input.role)?;
+        service.files.create_account(
+            &job.root,
+            input.username,
+            hash,
+            input.role,
+            Some(mutation),
+        )?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -155,11 +166,14 @@ async fn rename(
     Path(id): Path<String>,
     Json(input): Json<UsernameRequest>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    run(service, jar, move |service, _, _| {
+    run(service, jar, true, move |service, _, _, mutation| {
         admin::editable(&target(service, &id)?)?;
         crate::auth::validate_username(&input.username)
             .map_err(|e| ApiError::BadRequest(e.into()))?;
-        service.files.accounts().rename_user(&id, &input.username)?;
+        service
+            .files
+            .accounts()
+            .rename_user(&id, &input.username, Some(mutation))?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -171,7 +185,7 @@ async fn update(
     Path(id): Path<String>,
     Json(input): Json<UserUpdate>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    run(service, jar, move |service, job, actor| {
+    run(service, jar, true, move |service, job, actor, mutation| {
         let input = match input {
             UserUpdate::Password(password) => UserUpdate::Password(hash(password)?),
             other => other,
@@ -182,7 +196,7 @@ async fn update(
         let mut user = target(service, &id)?;
         let accounts = service.files.accounts();
         if admin::apply_update(&actor, &mut user, &accounts.list_users()?, input)? {
-            accounts.update_account(&mut user)?;
+            accounts.update_account(&mut user, Some(mutation))?;
             revoke(service, &id);
         }
         Ok(StatusCode::NO_CONTENT)
@@ -195,11 +209,14 @@ async fn require_password(
     jar: CookieJar,
     Path(id): Path<String>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    run(service, jar, move |service, _, _| {
+    run(service, jar, true, move |service, _, _, mutation| {
         let mut user = target(service, &id)?;
         admin::editable(&user)?;
         user.password_change_required = true;
-        service.files.accounts().update_account(&mut user)?;
+        service
+            .files
+            .accounts()
+            .update_account(&mut user, Some(mutation))?;
         revoke(service, &id);
         Ok(StatusCode::NO_CONTENT)
     })
@@ -212,16 +229,18 @@ async fn remove(
     Path(id): Path<String>,
     Json(input): Json<UsernameRequest>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    run(service, jar, move |service, _, actor| {
+    run(service, jar, true, move |service, _, actor, mutation| {
         let mut user = target(service, &id)?;
         let accounts = service.files.accounts();
         if admin::mark_deletion(&actor, &mut user, &accounts.list_users()?, &input.username)? {
-            accounts.update_account(&mut user)?;
+            accounts.update_account(&mut user, Some(mutation))?;
         }
         revoke(service, &id);
-        service
-            .files
-            .finish_account_deletion(&id, || service.gate.phase() != Phase::Unlocked)?;
+        service.files.finish_account_deletion(
+            &id,
+            || service.gate.phase() != Phase::Unlocked,
+            Some(mutation),
+        )?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
