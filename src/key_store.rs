@@ -419,7 +419,7 @@ impl Fixture {
                 return Ok(state.generation);
             }
             [_] => {
-                self.backup(password, backup, state, "before", fail)?;
+                self.backup(password, backup, state, &self.key_bytes()?, "before", fail)?;
                 let next = ring.add_generation()?;
                 write_key(&self.dir, &ring, password, true, "dual", fail)?;
                 next
@@ -439,8 +439,11 @@ impl Fixture {
             return Err("Redb generation did not switch".into());
         }
         verify_users(&self.db, state, &ring)?;
-        self.backup(password, backup, state, "after", fail)?;
+        // Prune the in-memory ring first. Keep the canonical envelope intact
+        // until the verified backup and its directory entry are durable.
         ring.retain_generation(target)?;
+        let envelope = ring.encode(password)?;
+        self.backup(password, backup, state, &envelope, "after", fail)?;
         write_key(&self.dir, &ring, password, true, "prune", fail)?;
         Ok(target)
     }
@@ -484,6 +487,7 @@ impl Fixture {
         password: &[u8],
         root: &Path,
         state: State,
+        envelope: &[u8],
         phase: &'static str,
         fail: &Fault,
     ) -> Result<()> {
@@ -498,8 +502,12 @@ impl Fixture {
         let final_path = root_path.join(format!("generation-{}-{id}", state.generation));
         new_directory(&temp)?;
         let dir = private_directory(&temp)?;
-        let envelope = self.key_bytes()?;
-        sync_bytes(&temp.join(KEY_FILE), &envelope)?;
+        let key_path = temp.join(KEY_FILE);
+        sync_bytes(&key_path, envelope)?;
+        let stored = read_envelope(&private_file(&key_path, false)?)?;
+        if stored != envelope {
+            return Err("Backup rfs.key does not match the staged envelope".into());
+        }
         // Source Redb remains exclusively open with no concurrent writer while copying.
         let mut copied = create_file(&temp.join(DB_FILE))?;
         let mut source = File::open(proc_path(&self.database_file))?;
@@ -510,14 +518,18 @@ impl Fixture {
         if backup_state != state {
             return Err("Backup generation or installation mismatch".into());
         }
-        verify_users(&copy, backup_state, &Keyring::open(&envelope, password)?)?;
+        let ring = Keyring::open(&stored, password)?;
+        if ring.generations().ne(std::iter::once(state.generation)) {
+            return Err("Backup rfs.key must contain only the active generation".into());
+        }
+        verify_users(&copy, backup_state, &ring)?;
         drop(copy);
         copied.sync_all()?;
         let manifest = serde_json::json!({
             "format": 1,
             "installation_id": hex::encode(state.installation),
             "active_generation": state.generation,
-            "rfs.key_sha256": hex::encode(Sha256::digest(&envelope)),
+            "rfs.key_sha256": hex::encode(Sha256::digest(&stored)),
             "metadata.redb_sha256": sha256_file(&temp.join(DB_FILE))?,
         });
         sync_bytes(

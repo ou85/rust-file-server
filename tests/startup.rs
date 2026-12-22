@@ -288,3 +288,63 @@ fn terminal_and_service_startup_use_application_directory() {
     assert!(!socket.exists());
     assert_layout(&app.0);
 }
+
+#[test]
+fn offline_master_password_restores_terminal_echo() {
+    fn echo(terminal: &Terminal) -> bool {
+        let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+        assert_eq!(
+            unsafe { libc::tcgetattr(terminal.input.as_raw_fd(), settings.as_mut_ptr()) },
+            0
+        );
+        unsafe { settings.assume_init() }.c_lflag & libc::ECHO != 0
+    }
+
+    let executable = Path::new(env!("CARGO_BIN_EXE_rust-file-server"));
+    let fixture =
+        Installation(std::env::temp_dir().join(format!("rfs-password-{}", uuid::Uuid::new_v4())));
+    let mut init = command(executable);
+    init.args(["key-fixture-init", "--profile", "standard", "--data-dir"])
+        .arg(&fixture.0);
+    let mut terminal = Terminal::spawn(init);
+    terminal.reply("New master password: ", MASTER);
+    terminal.reply("Repeat new master password: ", MASTER);
+    assert!(terminal.process.wait().success());
+    assert!(echo(&terminal));
+
+    for signal in [Some(libc::SIGINT), Some(libc::SIGTERM), None] {
+        let mut verify = command(executable);
+        verify
+            .args(["verify-master-password", "--data-dir"])
+            .arg(&fixture.0);
+        let mut terminal = Terminal::spawn(verify);
+        terminal.output.through("Current master password: ");
+        assert!(!echo(&terminal));
+        if let Some(signal) = signal {
+            assert_eq!(
+                unsafe { libc::kill(terminal.process.0.id() as i32, signal) },
+                0
+            );
+            terminal.output.through("Key command interrupted");
+        } else {
+            terminal.input.write_all(b"\xff\n").unwrap();
+            terminal
+                .output
+                .through("Expected 1–1024 bytes of UTF-8 input");
+        }
+        assert!(!terminal.process.wait().success());
+        assert!(echo(&terminal));
+    }
+
+    let mut verify = command(executable);
+    verify
+        .args(["verify-master-password", "--data-dir"])
+        .arg(&fixture.0);
+    let mut terminal = Terminal::spawn(verify);
+    terminal.output.through("Current master password: ");
+    // The terminal's literal-next character preserves CR as data.
+    writeln!(terminal.input, "{MASTER}\x16\r\x16\r").unwrap();
+    assert!(terminal.process.wait().success());
+    terminal.output.through("Verified generation 1");
+    assert!(echo(&terminal));
+}

@@ -2,14 +2,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use zeroize::Zeroizing;
 
 pub fn prompt_hidden(message: impl AsRef<str>) -> io::Result<Zeroizing<String>> {
-    hidden(message.as_ref(), None)
-}
-
-pub fn prompt_master(message: &str) -> io::Result<Zeroizing<String>> {
-    hidden(message, Some(1024))
-}
-
-fn hidden(message: &str, limit: Option<usize>) -> io::Result<Zeroizing<String>> {
+    let message = message.as_ref();
     if !io::stdin().is_terminal() {
         return Err(io::Error::other(
             "Hidden input requires an interactive terminal",
@@ -42,11 +35,8 @@ fn hidden(message: &str, limit: Option<usize>) -> io::Result<Zeroizing<String>> 
         write!(output, "{message}")?;
         output.flush()?;
         let mut input = io::stdin().lock();
-        let mut value = Zeroizing::new(String::with_capacity(limit.map_or(0, |n| n + 2)));
-        let read = match limit {
-            Some(max) => (&mut input).take((max + 2) as u64).read_line(&mut value),
-            None => input.read_line(&mut value),
-        };
+        let mut value = Zeroizing::new(String::new());
+        let read = input.read_line(&mut value);
         let restored = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &original) };
         drop(guard);
         if restored != 0 {
@@ -57,13 +47,6 @@ fn hidden(message: &str, limit: Option<usize>) -> io::Result<Zeroizing<String>> 
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "Password input ended",
-            ));
-        }
-        if let Some(max) = limit
-            && (!value.ends_with('\n') || value.trim_end_matches(['\r', '\n']).len() > max)
-        {
-            return Err(io::Error::other(
-                "Master password input exceeds the terminal limit",
             ));
         }
         let len = value.trim_end_matches(['\r', '\n']).len();
@@ -81,6 +64,25 @@ pub async fn prompt_master_into(buffer: &mut [u8]) -> io::Result<usize> {
 }
 
 pub async fn prompt_into(buffer: &mut [u8], message: &str, secret: bool) -> io::Result<usize> {
+    read_terminal(buffer, message, secret, false, 1024).await
+}
+
+pub async fn prompt_offline(
+    buffer: &mut rust_file_server::secure_memory::SecretPage,
+    message: &str,
+    max: usize,
+) -> io::Result<usize> {
+    // Existing offline envelopes used input with all trailing CR bytes removed.
+    read_terminal(buffer, message, true, true, max).await
+}
+
+async fn read_terminal(
+    buffer: &mut [u8],
+    message: &str,
+    secret: bool,
+    trim_all_cr: bool,
+    max: usize,
+) -> io::Result<usize> {
     use std::{
         fs::OpenOptions,
         os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
@@ -90,8 +92,15 @@ pub async fn prompt_into(buffer: &mut [u8], message: &str, secret: bool) -> io::
     struct Restore<'a>(&'a AsyncFd<std::fs::File>, libc::termios);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            if unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSAFLUSH, &self.1) } != 0 {
-                eprintln!("Terminal restore failed: {}", io::Error::last_os_error());
+            loop {
+                if unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSAFLUSH, &self.1) } == 0 {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    eprintln!("Terminal restore failed: {error}");
+                    break;
+                }
             }
         }
     }
@@ -132,9 +141,18 @@ pub async fn prompt_into(buffer: &mut [u8], message: &str, secret: bool) -> io::
     let line = line
         .strip_suffix(b"\n")
         .ok_or_else(|| io::Error::other("Incomplete password input"))?;
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    if line.is_empty() || line.len() > 1024 || std::str::from_utf8(line).is_err() {
-        return Err(io::Error::other("Expected 1–1024 bytes of UTF-8 input"));
+    let line = if trim_all_cr {
+        &line[..line
+            .iter()
+            .rposition(|&byte| byte != b'\r')
+            .map_or(0, |index| index + 1)]
+    } else {
+        line.strip_suffix(b"\r").unwrap_or(line)
+    };
+    if line.is_empty() || line.len() > max || std::str::from_utf8(line).is_err() {
+        return Err(io::Error::other(format!(
+            "Expected 1–{max} bytes of UTF-8 input"
+        )));
     }
     Ok(line.len())
 }

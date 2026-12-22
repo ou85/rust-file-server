@@ -15,8 +15,8 @@
 | RFS-036 | Memory Protection | DONE |
 | RFS-037 | RFS2 Encrypted File Format | DONE |
 | RFS-038 | Data Integrity and Verification | DONE |
-| RFS-039 | Clean Server Initialization | IN PROGRESS |
-| RFS-040 | Security Audit and Stress Testing | PLANNED |
+| RFS-039 | Clean Server Initialization | DONE |
+| RFS-040 | Security Audit and Stress Testing | IN PROGRESS |
 | RFS-041 | Release 0.2.0 | PLANNED |
 
 ## Контекст для следующего разработчика

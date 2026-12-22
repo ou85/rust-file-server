@@ -85,7 +85,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return unlock::run(command, &args[2..]).await;
     }
     if let Some(command) = args.get(1).filter(|arg| key_cli::handles(arg)) {
-        return key_cli::run(command, &args[2..]);
+        return key_cli::run(command, &args[2..]).await;
     }
 
     if matches!(args.get(1).map(String::as_str), Some("--help") | Some("-h")) {

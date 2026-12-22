@@ -101,30 +101,39 @@ fn decoded_users(store: &Fixture, state: State, ring: &Keyring) -> Vec<(Value, S
         .collect()
 }
 
-fn assert_backup(root: &Path, generation: u64, password: &[u8]) {
-    let path = fs::read_dir(root)
+fn assert_backups(root: &Path, generation: u64, original_envelope: Option<&[u8]>) {
+    let mut paths = fs::read_dir(root)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .find(|path| {
+        .filter(|path| {
             path.file_name()
                 .unwrap()
                 .to_string_lossy()
                 .starts_with(&format!("generation-{generation}-"))
         })
-        .unwrap();
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(path.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["active_generation"], generation);
-    for file in [KEY_FILE, DB_FILE] {
-        assert_eq!(
-            manifest[format!("{file}_sha256")],
-            sha256_file(&path.join(file)).unwrap()
-        );
+        .peekable();
+    assert!(paths.peek().is_some());
+    for path in paths {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(path.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["active_generation"], generation);
+        for file in [KEY_FILE, DB_FILE] {
+            assert_eq!(
+                manifest[format!("{file}_sha256")],
+                sha256_file(&path.join(file)).unwrap()
+            );
+        }
+        let db = redb::ReadOnlyDatabase::open(path.join(DB_FILE)).unwrap();
+        let state = State::load(&db).unwrap();
+        assert_eq!(state.generation, generation);
+        let envelope = fs::read(path.join(KEY_FILE)).unwrap();
+        if let Some(original) = original_envelope {
+            assert_eq!(envelope, original);
+        }
+        let ring = Keyring::open(&envelope, PASSWORD).unwrap();
+        assert!(ring.generations().eq(std::iter::once(generation)));
+        verify_users(&db, state, &ring).unwrap();
     }
-    let db = Database::open(path.join(DB_FILE)).unwrap();
-    let state = State::load(&db).unwrap();
-    let ring = Keyring::open(&fs::read(path.join(KEY_FILE)).unwrap(), password).unwrap();
-    verify_users(&db, state, &ring).unwrap();
 }
 
 #[test]
@@ -134,6 +143,7 @@ fn rotate_fixture_recovers_from_transaction_and_backup_boundaries() {
     let backups = root.0.join("backups");
     new_directory(&backups).unwrap();
     init_fixture(&data, PASSWORD, Profile::STANDARD, None).unwrap();
+    let original_envelope = fs::read(data.join(KEY_FILE)).unwrap();
     let original = {
         let store = Fixture::open(&data).unwrap();
         assert!(Fixture::open(&data).is_err());
@@ -171,6 +181,10 @@ fn rotate_fixture_recovers_from_transaction_and_backup_boundaries() {
             generation,
             "{phase} {boundary:?}"
         );
+        if phase == "after" {
+            let (_, _, generations) = Keyring::inspect(&store.key_bytes().unwrap()).unwrap();
+            assert_eq!(generations, 1..=2, "{boundary:?}");
+        }
     }
     let store = Fixture::open(&data).unwrap();
     assert_eq!(store.rotate(PASSWORD, &backups, true).unwrap(), 2);
@@ -181,8 +195,8 @@ fn rotate_fixture_recovers_from_transaction_and_backup_boundaries() {
         assert_eq!(record, before);
         assert!(key.matches(old));
     }
-    assert_backup(&backups, 1, PASSWORD);
-    assert_backup(&backups, 2, PASSWORD);
+    assert_backups(&backups, 1, Some(&original_envelope));
+    assert_backups(&backups, 2, None);
     store.change_password(PASSWORD, REPLACEMENT, None).unwrap();
     assert!(store.verify(PASSWORD).is_err());
     assert_eq!(store.verify(REPLACEMENT).unwrap(), 2);
