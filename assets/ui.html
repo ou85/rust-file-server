@@ -227,6 +227,8 @@
         .drop-zone:hover, .drop-zone.drag-over { border-color: #36a962; background: #f4fbf6; }
         .drop-title { font-weight: 700; }
         .drop-hint { color: #777; font-size: 13px; }
+        .drop-error { margin: .5rem 0 0; color: #c73d3d; font-size: 13px; overflow-wrap: anywhere; }
+        .drop-error:empty { display: none; }
         .file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
         .folder-picker { display: flex; justify-content: flex-end; margin-top: .75rem; }
         .folder-button { display: inline-flex; align-items: center; justify-content: center; min-height: 2.25rem; padding: 0 .9rem; border: 1px solid #d0d0d0; border-radius: .5rem; background: #fff; color: #222; cursor: pointer; font-size: .875rem; }
@@ -427,6 +429,7 @@
                 <span class="drop-hint">or choose files to add them to the upload list</span>
                 <input type="file" id="file" class="file-input" multiple>
             </label>
+            <p class="drop-error" id="dropError" role="alert"></p>
             <div class="folder-picker"><label class="folder-button" for="folderInput">Upload folder</label><input type="file" id="folderInput" class="file-input" webkitdirectory directory multiple></div>
         </div>
         <section class="ready-queue" id="readyQueue" aria-live="polite">
@@ -942,14 +945,54 @@
             event.preventDefault(); dropZone.classList.remove('drag-over');
         }));
         dropZone.addEventListener('drop', event => {
-            if (event.dataTransfer.files.length) addFiles(event.dataTransfer.files);
+            const items = Array.from(event.dataTransfer.items).filter(item => item.kind === 'file');
+            const error = document.getElementById('dropError');
+            error.textContent = '';
+            // Capture entries while the drop event still grants access to them.
+            const entries = items.map(item => typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null);
+            if (!items.length || entries.some(entry => !entry)) {
+                error.textContent = 'This browser cannot inspect dropped folders. Use Upload folder for folders or choose files instead.';
+                return;
+            }
+            addDroppedEntries(entries).catch(() => {
+                error.textContent = 'Could not read some dropped items. Try again or use Upload folder.';
+            });
         });
+
+        async function addDroppedEntries(entries) {
+            const files = [];
+            let failed = false;
+            async function visit(entry, parent) {
+                const path = parent ? `${parent}/${entry.name}` : entry.name;
+                try {
+                    if (entry.isFile) {
+                        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+                        files.push({ file, relativePath: path });
+                    } else if (entry.isDirectory) {
+                        const reader = entry.createReader();
+                        while (true) {
+                            const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+                            if (!batch.length) break;
+                            for (const child of batch) await visit(child, path);
+                        }
+                    } else {
+                        failed = true;
+                    }
+                } catch (_) {
+                    failed = true;
+                }
+            }
+            for (const entry of entries) await visit(entry, '');
+            await addFiles(files);
+            if (failed) throw new Error('Some dropped items could not be read');
+        }
 
         async function addFiles(files) {
             const known = new Set(pendingFiles.map(item => `${item.relativePath}\u0000${item.file.size}\u0000${item.file.lastModified}`));
             let processed = 0;
-            for (const file of Array.from(files)) {
-                const relativePath = file.webkitRelativePath || file.name;
+            for (const item of Array.from(files)) {
+                const file = item.file || item;
+                const relativePath = item.relativePath || file.webkitRelativePath || file.name;
                 const key = `${relativePath}\u0000${file.size}\u0000${file.lastModified}`;
                 if (!known.has(key)) {
                     known.add(key);
@@ -1253,6 +1296,7 @@
             uploadInProgress = true;
             uploadBtn.disabled = true;
             uploadBtn.textContent = 'Uploading...';
+            try {
             for (const entry of [...pendingFiles]) {
                 if (!pendingFiles.includes(entry) || !['queued', 'error'].includes(entry.status) || entry.cancelRequested) continue;
                 entry.status = 'uploading'; entry.progress = 0; renderQueue();
@@ -1266,9 +1310,11 @@
                     }
                 }
             }
-            uploadInProgress = false;
-            uploadBtn.textContent = 'Upload selected files';
-            uploadBtn.disabled = false;
+            } finally {
+                uploadInProgress = false;
+                uploadBtn.textContent = 'Upload selected files';
+                uploadBtn.disabled = false;
+            }
         }
 
         function formatDate(ts) {
