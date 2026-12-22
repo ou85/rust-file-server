@@ -1,5 +1,10 @@
 use super::*;
+use crate::{
+    domain::FolderMetadata,
+    metadata::{FOLDERS, USERNAMES, root_folder_id},
+};
 use rust_file_server::rfs2_file::{BLOCK, check_partial, check_structure};
+use std::collections::{HashMap, HashSet};
 use zeroize::{Zeroize, Zeroizing};
 
 type Table = redb::ReadOnlyTable<&'static str, &'static str>;
@@ -81,6 +86,7 @@ pub(super) fn missing(error: &(dyn Error + 'static)) -> bool {
 }
 
 struct Scan<'a> {
+    snapshot: redb::ReadTransaction,
     state: State,
     published: Option<Table>,
     pending: Option<Table>,
@@ -88,6 +94,17 @@ struct Scan<'a> {
     users: Table,
     blobs: Option<&'a File>,
     partial: Option<&'a File>,
+}
+
+fn optional_table(
+    tx: &redb::ReadTransaction,
+    definition: TableDefinition<&'static str, &'static str>,
+) -> Result<Option<Table>> {
+    match tx.open_table(definition) {
+        Ok(table) => Ok(Some(table)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn lookup(table: Option<&Table>, key: &str) -> Result<Option<String>> {
@@ -103,21 +120,115 @@ impl<'a> Scan<'a> {
         blobs: Option<&'a File>,
         partial: Option<&'a File>,
     ) -> Result<Self> {
-        let tx = db.begin_read()?;
-        let table = |definition| match tx.open_table(definition) {
-            Ok(table) => Ok(Some(table)),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(error) => Err(error),
-        };
+        let snapshot = db.begin_read()?;
         Ok(Self {
-            state: State::load(db)?,
-            published: table(FILES)?,
-            pending: table(PENDING)?,
-            retired: table(RETIRED)?,
-            users: tx.open_table(USERS)?,
+            state: State::load_snapshot(&snapshot)?,
+            published: optional_table(&snapshot, FILES)?,
+            pending: optional_table(&snapshot, PENDING)?,
+            retired: optional_table(&snapshot, RETIRED)?,
+            users: snapshot.open_table(USERS)?,
+            snapshot,
             blobs,
             partial,
         })
+    }
+
+    fn verify_metadata(&self, report: &mut Report) -> Result<()> {
+        let usernames = optional_table(&self.snapshot, USERNAMES)?;
+        let folder_table = optional_table(&self.snapshot, FOLDERS)?;
+        if self.state.production {
+            if usernames.is_none() {
+                report.defect("usernames", "missing username index");
+            }
+            if folder_table.is_none() {
+                report.defect("folders", "missing folder table");
+            }
+        }
+
+        let mut accounts = HashMap::new();
+        for row in self.users.iter()? {
+            let (id, value) = row?;
+            match serde_json::from_str::<UserAccount>(value.value()) {
+                Ok(user) if user.id == id.value() && canonical_uuid(&user.id).is_some() => {
+                    accounts.insert(user.id, user.username);
+                }
+                _ => report.defect(
+                    &format!("user {:?}", id.value()),
+                    "invalid account metadata",
+                ),
+            }
+        }
+        let mut folders = HashMap::new();
+        if let Some(table) = folder_table {
+            for row in table.iter()? {
+                let (id, value) = row?;
+                match serde_json::from_str::<FolderMetadata>(value.value()) {
+                    Ok(folder) if folder.id == id.value() => {
+                        folders.insert(folder.id.clone(), folder);
+                    }
+                    _ => report.defect(
+                        &format!("folder {:?}", id.value()),
+                        "invalid folder metadata",
+                    ),
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for (id, username) in &accounts {
+            let object = format!("user {id}");
+            if !seen.insert(username) {
+                report.defect(&object, format_args!("duplicate username {username:?}"));
+            }
+            // Legacy fixtures can mix accounts with and without these links.
+            // Only production promises complete links in both directions.
+            if self.state.production {
+                if lookup(usernames.as_ref(), username)?.as_deref() != Some(id.as_str()) {
+                    report.defect(
+                        &object,
+                        "username index entry missing or points to a different account",
+                    );
+                }
+                if !folders.contains_key(&root_folder_id(id)) {
+                    report.defect(&object, "account root folder missing");
+                }
+            }
+        }
+        if let Some(usernames) = usernames {
+            for row in usernames.iter()? {
+                let (username, id) = row?;
+                if accounts.get(id.value()).map(String::as_str) != Some(username.value()) {
+                    report.defect(
+                        &format!("username index {:?}", username.value()),
+                        "target missing or username differs",
+                    );
+                }
+            }
+        }
+        verify_folders(&folders, &accounts, report);
+        if let Some(published) = &self.published {
+            for row in published.iter()? {
+                let (id, value) = row?;
+                let Ok(record) = serde_json::from_str::<Record>(value.value()) else {
+                    // The blob pass already reports malformed file records.
+                    continue;
+                };
+                let object = format!("file {:?}", id.value());
+                if !accounts.contains_key(&record.owner) {
+                    report.defect(&object, "file owner missing or invalid");
+                }
+                if let Some(details) = record.metadata {
+                    match folders.get(&details.folder_id) {
+                        None => report.defect(&object, "referenced folder missing or invalid"),
+                        Some(folder) if folder.owner_id != record.owner => {
+                            report.defect(&object, "file and folder owners differ");
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn identity(&self, file: Uuid, revision: [u8; 32], owner: &str) -> Result<Identity> {
@@ -359,6 +470,54 @@ impl<'a> Scan<'a> {
     }
 }
 
+fn verify_folders(
+    folders: &HashMap<String, FolderMetadata>,
+    accounts: &HashMap<String, String>,
+    report: &mut Report,
+) {
+    for (id, folder) in folders {
+        let object = format!("folder {id:?}");
+        if !accounts.contains_key(&folder.owner_id) {
+            report.defect(&object, "folder owner missing or invalid");
+        }
+        match &folder.parent_id {
+            None if *id == root_folder_id(&folder.owner_id) && folder.name.is_empty() => {}
+            None => report.defect(&object, "invalid folder root"),
+            Some(_) if id.starts_with("root-") => {
+                report.defect(&object, "root folder has a parent")
+            }
+            Some(parent) => match folders.get(parent) {
+                None => report.defect(&object, "parent folder missing or invalid"),
+                Some(parent) if parent.owner_id != folder.owner_id => {
+                    report.defect(&object, "folder and parent owners differ");
+                }
+                Some(_) => {}
+            },
+        }
+    }
+
+    // An already traversed chain need not be followed again, even when it
+    // leads to a corrupt parent or a cycle.
+    let mut checked = HashSet::new();
+    let mut visiting = HashSet::new();
+    for start in folders.keys() {
+        let mut next = Some(start.as_str());
+        while let Some(id) = next {
+            if checked.contains(id) {
+                break;
+            }
+            if !visiting.insert(id) {
+                report.defect(&format!("folder {id:?}"), "folder hierarchy cycle");
+                break;
+            }
+            next = folders
+                .get(id)
+                .and_then(|folder| folder.parent_id.as_deref());
+        }
+        checked.extend(visiting.drain());
+    }
+}
+
 fn journal_label(name: &str, upload: bool) -> String {
     format!("{} {name:?}", if upload { "upload" } else { "tombstone" })
 }
@@ -511,7 +670,40 @@ impl Files {
 }
 
 impl Files {
-    pub fn scrub(&self, key: &SecretKey, mut wait: impl FnMut(u64) -> bool) -> Result<()> {
+    pub fn scrub(&self, key: &SecretKey, wait: impl FnMut(u64) -> bool) -> Result<()> {
+        let Some(report) = self.scrub_pass(key, wait)? else {
+            return Ok(());
+        };
+        if crate::terminal_output::interactive() {
+            let has_errors = report.defects > 0 || report.io_errors > 0;
+            let level = if has_errors { "FAIL" } else { " OK " };
+            let suffix = if has_errors {
+                format!(
+                    ", {} defects, {} I/O errors",
+                    report.defects, report.io_errors
+                )
+            } else {
+                String::new()
+            };
+            crate::terminal_output::status(
+                level,
+                &format!(
+                    "Integrity check: {} files, {} blocks verified{suffix}",
+                    report.published, report.blocks
+                ),
+            );
+            crate::terminal_output::separator();
+        } else {
+            eprintln!("{}", report.summary("background scrub"));
+        }
+        Ok(())
+    }
+
+    fn scrub_pass(
+        &self,
+        key: &SecretKey,
+        mut wait: impl FnMut(u64) -> bool,
+    ) -> Result<Option<Report>> {
         use std::ops::Bound::{Excluded, Unbounded};
         let mut after: Option<String> = None;
         let mut buffer = Zeroizing::new(Vec::with_capacity(BLOCK));
@@ -528,41 +720,16 @@ impl Files {
                     .map(|(id, row)| (id.value().to_owned(), row.value().to_owned()))
             };
             let Some((id, row)) = next else {
-                if crate::terminal_output::interactive() {
-                    let level = if report.defects > 0 || report.io_errors > 0 {
-                        "FAIL"
-                    } else {
-                        " OK "
-                    };
-                    let suffix = if report.defects > 0 || report.io_errors > 0 {
-                        format!(
-                            ", {} defects, {} I/O errors",
-                            report.defects, report.io_errors
-                        )
-                    } else {
-                        String::new()
-                    };
-                    crate::terminal_output::status(
-                        level,
-                        &format!(
-                            "Integrity check: {} files, {} blocks verified{suffix}",
-                            report.published, report.blocks
-                        ),
-                    );
-                    crate::terminal_output::separator();
-                } else {
-                    eprintln!("{}", report.summary("background scrub"));
-                }
-                return Ok(());
+                return Ok(Some(report));
             };
             let mut name = format!("file {id:?}");
             let mut verified_blocks = 0;
+            let record = serde_json::from_str::<Record>(&row);
             let result = (|| -> Result<bool> {
                 let file = canonical_uuid(&id).ok_or("Invalid published file ID")?;
-                let record: Record =
-                    serde_json::from_str(&row).map_err(|_| "Invalid published metadata")?;
+                let record = record.as_ref().map_err(|_| "Invalid published metadata")?;
                 name = blob_name(file, &record.revision);
-                let mut reader = self.open_revision(key, file, &record)?;
+                let mut reader = self.open_revision(key, file, record)?;
                 for index in 0..record.size.div_ceil(BLOCK as u64) {
                     let bytes = (record.size - index * BLOCK as u64).min(BLOCK as u64) + 16;
                     if !wait(bytes) {
@@ -574,25 +741,39 @@ impl Files {
                 }
                 Ok(true)
             })();
-            // Suppress findings about revisions deleted or replaced during scrub.
+            if matches!(result, Ok(false)) {
+                return Ok(None);
+            }
+            // The table lookup fixes the file ID. Only the blob identity and
+            // extent affect whether the result still applies.
             let tx = self.fixture.db.begin_read()?;
             let table = tx.open_table(FILES)?;
-            if table
-                .get(id.as_str())?
-                .is_some_and(|current| current.value() == row)
-            {
+            let still_published = table.get(id.as_str())?.is_some_and(|current| {
+                match &record {
+                    Ok(verified) => {
+                        serde_json::from_str::<Record>(current.value()).is_ok_and(|current| {
+                            current.revision == verified.revision
+                                && current.owner == verified.owner
+                                && current.size == verified.size
+                        })
+                    }
+                    // A malformed row has no revision to compare. Report it
+                    // if the same malformed entry is still present.
+                    Err(_) => current.value() == row,
+                }
+            });
+            if still_published {
                 match result {
-                    Ok(true) => {
+                    Ok(_) => {
                         report.published += 1;
                         report.blocks += verified_blocks;
                     }
-                    Ok(false) => return Ok(()),
                     Err(error) => report.error(&name, &*error),
                 }
             }
             after = Some(id);
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -633,13 +814,12 @@ impl OfflineStore {
     }
 
     pub fn verify(&self, ring: &Keyring) -> Result<u8> {
-        let state = State::load(&self.db)?;
-        let key = ring.key(state.generation)?;
         let dir = proc_path(&self.dir);
         let blobs = optional_open(&dir.join(BLOBS_DIR), private_directory)?;
         let partial = optional_open(&dir.join(PARTIAL_DIR), private_directory)?;
-        let (report, _) =
-            Scan::new(&self.db, blobs.as_ref(), partial.as_ref())?.scan(Some(key), true)?;
+        let scan = Scan::new(&self.db, blobs.as_ref(), partial.as_ref())?;
+        let (mut report, _) = scan.scan(Some(ring.key(scan.state.generation)?), true)?;
+        scan.verify_metadata(&mut report)?;
         println!("{}", report.summary("full verification"));
         Ok(report.exit_code())
     }

@@ -56,6 +56,10 @@ struct State {
 impl State {
     fn load(db: &impl ReadableDatabase) -> Result<Self> {
         let tx = db.begin_read()?;
+        Self::load_snapshot(&tx)
+    }
+
+    fn load_snapshot(tx: &redb::ReadTransaction) -> Result<Self> {
         let table = match tx.open_table(STATE) {
             Err(redb::TableError::TableDoesNotExist(_)) => {
                 return Err("Not an RFS2 installation".into());

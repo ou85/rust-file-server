@@ -501,3 +501,338 @@ fn account_recovery_preserves_contradictory_and_unrelated_publications() {
         assert!(tx.open_table(RETIRED).unwrap().is_empty().unwrap());
     }
 }
+
+#[test]
+fn full_verification_reports_metadata_defects_in_the_read_snapshot() {
+    let dir =
+        TestDir(std::env::temp_dir().join(format!("rfs-metadata-snapshot-{}", Uuid::new_v4())));
+    new_directory(&dir.0).unwrap();
+    let data = dir.data();
+    crate::key_store::initialization::Initializer::open(&data, false)
+        .unwrap()
+        .initialize(
+            PASSWORD,
+            "operator",
+            crate::auth::hash_password("synthetic admin password").unwrap(),
+        )
+        .unwrap();
+    let fixture = Fixture::open_runtime(&data).unwrap();
+    let key = fixture.unlock_key(PASSWORD).unwrap();
+    let (files, fixture) = Files::start(fixture, false).unwrap();
+    let files = Arc::new(files);
+    let owner = fixture
+        .accounts()
+        .get_user_by_username("operator")
+        .unwrap()
+        .unwrap();
+    let mut pending = files
+        .create_account(
+            &key,
+            "pending-check".into(),
+            String::new(),
+            crate::domain::UserRole::User,
+            None,
+        )
+        .unwrap();
+    let parent = fixture
+        .accounts()
+        .create_folder(&owner.id, None, "parent", None)
+        .unwrap();
+    let child = fixture
+        .accounts()
+        .create_folder(&owner.id, Some(&parent.id), "child", None)
+        .unwrap();
+    let id = Uuid::new_v4();
+    let mut upload = files.begin_upload(&key, &owner.id, id, None).unwrap();
+    let name = upload.name.clone();
+    upload.set_details(FileDetails {
+        filename: "data.txt".into(),
+        folder_id: child.id.clone(),
+        created_at: 1,
+        modified_at: 1,
+    });
+    upload.push(b"authenticated content").unwrap();
+    upload.finish(|| false, None).unwrap();
+    publish(
+        &files,
+        &key,
+        &pending.id,
+        Uuid::new_v4(),
+        b"pending legacy file",
+    );
+    pending.active = false;
+    pending.deletion_pending = true;
+    fixture
+        .accounts()
+        .update_account(&mut pending, None)
+        .unwrap();
+
+    let scan = Scan::new(&fixture.db, Some(&files.blobs), Some(&files.partial)).unwrap();
+    let mut initial = Report::default();
+    scan.verify_metadata(&mut initial).unwrap();
+    assert_eq!(initial.exit_code(), 0);
+
+    let file_id = id.to_string();
+    let file = lookup(scan.published.as_ref(), &file_id).unwrap().unwrap();
+    let file_with = |owner: &str, folder: &str| {
+        let mut record: Record = serde_json::from_str(&file).unwrap();
+        record.owner = owner.to_owned();
+        record.metadata.as_mut().unwrap().folder_id = folder.to_owned();
+        serde_json::to_string(&record).unwrap()
+    };
+    let folder_with = |folder: &FolderMetadata, owner: &str, parent: Option<&str>| {
+        let mut folder = folder.clone();
+        folder.owner_id = owner.to_owned();
+        folder.parent_id = parent.map(str::to_owned);
+        serde_json::to_string(&folder).unwrap()
+    };
+    let mut duplicate = pending.clone();
+    duplicate.username = owner.username.clone();
+    let missing = Uuid::new_v4().to_string();
+    let foreign_root = root_folder_id(&pending.id);
+    for (case, table, row, value) in [
+        (
+            "missing index entry",
+            USERNAMES,
+            owner.username.as_str(),
+            None,
+        ),
+        (
+            "index points to wrong account",
+            USERNAMES,
+            owner.username.as_str(),
+            Some(pending.id.clone()),
+        ),
+        (
+            "dangling index entry",
+            USERNAMES,
+            "dangling",
+            Some(missing.clone()),
+        ),
+        (
+            "duplicate username",
+            USERS,
+            pending.id.as_str(),
+            Some(serde_json::to_string(&duplicate).unwrap()),
+        ),
+        (
+            "missing file owner",
+            FILES,
+            file_id.as_str(),
+            Some(file_with(&missing, &child.id)),
+        ),
+        (
+            "missing file folder",
+            FILES,
+            file_id.as_str(),
+            Some(file_with(&owner.id, &missing)),
+        ),
+        (
+            "foreign file folder",
+            FILES,
+            file_id.as_str(),
+            Some(file_with(&owner.id, &foreign_root)),
+        ),
+        (
+            "missing folder owner",
+            FOLDERS,
+            child.id.as_str(),
+            Some(folder_with(&child, &missing, Some(&parent.id))),
+        ),
+        (
+            "missing folder parent",
+            FOLDERS,
+            child.id.as_str(),
+            Some(folder_with(&child, &owner.id, Some(&missing))),
+        ),
+        (
+            "foreign folder parent",
+            FOLDERS,
+            child.id.as_str(),
+            Some(folder_with(&child, &owner.id, Some(&foreign_root))),
+        ),
+        (
+            "invalid root",
+            FOLDERS,
+            child.id.as_str(),
+            Some(folder_with(&child, &owner.id, None)),
+        ),
+        (
+            "cycle",
+            FOLDERS,
+            parent.id.as_str(),
+            Some(folder_with(&parent, &owner.id, Some(&child.id))),
+        ),
+    ] {
+        let original =
+            lookup(optional_table(&scan.snapshot, table).unwrap().as_ref(), row).unwrap();
+        let write = |value: Option<&str>| {
+            let tx = fixture.db.begin_write().unwrap();
+            if let Some(value) = value {
+                tx.open_table(table).unwrap().insert(row, value).unwrap();
+            } else {
+                tx.open_table(table).unwrap().remove(row).unwrap();
+            }
+            tx.commit().unwrap();
+        };
+        write(value.as_deref());
+        let mut current = Report::default();
+        Scan::new(&fixture.db, None, None)
+            .unwrap()
+            .verify_metadata(&mut current)
+            .unwrap();
+        assert_eq!(current.exit_code(), 1, "{case}");
+        let mut original_snapshot = Report::default();
+        scan.verify_metadata(&mut original_snapshot).unwrap();
+        assert_eq!(
+            original_snapshot.exit_code(),
+            0,
+            "{case} changed the original snapshot"
+        );
+        write(original.as_deref());
+    }
+
+    let tx = fixture.db.begin_write().unwrap();
+    let bad_file = file_with(&owner.id, &missing);
+    tx.open_table(FILES)
+        .unwrap()
+        .insert(file_id.as_str(), bad_file.as_str())
+        .unwrap();
+    tx.commit().unwrap();
+    drop(scan);
+    drop(files);
+    drop(fixture);
+
+    let blob = data.join(BLOBS_DIR).join(name);
+    let db_path = data.join(DB_FILE);
+    let before = (fs::read(&db_path).unwrap(), fs::read(&blob).unwrap());
+    let offline = OfflineStore::open(&data).unwrap();
+    let ring = offline.unlock(PASSWORD).unwrap();
+    assert_eq!(offline.verify(&ring).unwrap(), 1);
+    assert_eq!(
+        (fs::read(db_path).unwrap(), fs::read(blob).unwrap()),
+        before
+    );
+}
+
+#[test]
+fn full_verification_accepts_mixed_legacy_fixture_metadata() {
+    let dir = TestDir::new();
+    let fixture = Arc::new(Fixture::open(&dir.data()).unwrap());
+    let key = fixture.unlock_key(PASSWORD).unwrap();
+    let (owner, _) = owners(&fixture);
+    let files = Arc::new(Files::open(fixture.clone()).unwrap());
+    files
+        .create_account(
+            &key,
+            "indexed-user".into(),
+            String::new(),
+            crate::domain::UserRole::User,
+            None,
+        )
+        .unwrap();
+    fixture.accounts().ensure_root_folder(&owner).unwrap();
+    publish(&files, &key, &owner, Uuid::new_v4(), b"legacy data");
+    drop((files, fixture));
+    let offline = OfflineStore::open(&dir.data()).unwrap();
+    let ring = offline.unlock(PASSWORD).unwrap();
+    assert_eq!(offline.verify(&ring).unwrap(), 0);
+}
+
+fn damage_first_block(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[96] ^= 1;
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn scrub_keeps_defects_after_rename_and_move() {
+    let dir = TestDir::new();
+    let fixture = Arc::new(Fixture::open(&dir.data()).unwrap());
+    let key = fixture.unlock_key(PASSWORD).unwrap();
+    let files = Arc::new(Files::open(fixture.clone()).unwrap());
+    let owner = files
+        .create_account(
+            &key,
+            "scrub-owner".into(),
+            String::new(),
+            crate::domain::UserRole::User,
+            None,
+        )
+        .unwrap();
+    let folder = fixture
+        .accounts()
+        .create_folder(&owner.id, None, "destination", None)
+        .unwrap();
+    let id = Uuid::new_v4();
+    let name = publish(&files, &key, &owner.id, id, b"content");
+    damage_first_block(&dir.data().join(BLOBS_DIR).join(name));
+
+    for (folder_id, filename) in [
+        (None, Some("renamed.txt")),
+        (Some(folder.id.as_str()), None),
+    ] {
+        let mut edited = false;
+        let report = files
+            .scrub_pass(&key, |bytes| {
+                if bytes == b"content".len() as u64 + 16 {
+                    assert!(!edited);
+                    files
+                        .edit_files(&owner.id, &[id], folder_id, filename, None)
+                        .unwrap();
+                    edited = true;
+                }
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert!(edited);
+        assert_eq!(report.defects, 1);
+        assert_eq!(report.io_errors, 0);
+    }
+
+    // The pacing callback can still cancel before a block is read.
+    assert!(
+        files
+            .scrub_pass(&key, |bytes| bytes == 128)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn scrub_discards_defects_after_replacement_or_deletion() {
+    let dir = TestDir::new();
+    let fixture = Arc::new(Fixture::open(&dir.data()).unwrap());
+    let key = fixture.unlock_key(PASSWORD).unwrap();
+    let (owner, _) = owners(&fixture);
+    let files = Arc::new(Files::open(fixture).unwrap());
+
+    for replace in [true, false] {
+        let id = Uuid::new_v4();
+        let name = publish(&files, &key, &owner, id, b"content");
+        damage_first_block(&dir.data().join(BLOBS_DIR).join(name));
+        let mut changed = false;
+        let report = files
+            .scrub_pass(&key, |bytes| {
+                if bytes == b"content".len() as u64 + 16 {
+                    assert!(!changed);
+                    if replace {
+                        publish(&files, &key, &owner, id, b"replacement");
+                    } else {
+                        assert!(files.delete(&owner, id, || false, None).unwrap());
+                    }
+                    changed = true;
+                }
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert!(changed);
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(report.published, 0);
+        if replace {
+            assert!(files.delete(&owner, id, || false, None).unwrap());
+        }
+    }
+}
