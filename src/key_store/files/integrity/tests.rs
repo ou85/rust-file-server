@@ -1,4 +1,5 @@
 use super::*;
+use redb::ReadableTableMetadata;
 use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
 
 const PASSWORD: &[u8] = b"RFS2 integrity integration fixture";
@@ -265,7 +266,8 @@ fn deletion_and_recovery_resume_after_each_durable_boundary() {
                             Ok(())
                         }
                     },
-                    None
+                    None,
+                    DeletionScope::File,
                 )
                 .is_err()
         );
@@ -356,4 +358,146 @@ fn killed_recovery_releases_exclusive_lock_and_retries() {
     assert_eq!(scan(&files, Some(&key)).exit_code(), 0);
     drop(files);
     drop(fixture);
+}
+
+#[test]
+fn account_recovery_preserves_contradictory_and_unrelated_publications() {
+    let dir =
+        TestDir(std::env::temp_dir().join(format!("rfs-account-recovery-{}", Uuid::new_v4())));
+    new_directory(&dir.0).unwrap();
+    let data = dir.data();
+    crate::key_store::initialization::Initializer::open(&data, false)
+        .unwrap()
+        .initialize(
+            PASSWORD,
+            "operator",
+            crate::auth::hash_password("synthetic administrator password").unwrap(),
+        )
+        .unwrap();
+    let fixture = Fixture::open_runtime(&data).unwrap();
+    let key = fixture.unlock_key(PASSWORD).unwrap();
+    let (files, fixture) = Files::start(fixture, false).unwrap();
+    let files = Arc::new(files);
+    let create = |name: &str| {
+        files
+            .create_account(
+                &key,
+                name.into(),
+                String::new(),
+                crate::domain::UserRole::User,
+                None,
+            )
+            .unwrap()
+    };
+    let mut contradictory = create("contradictory");
+    let mut pending = create("pending");
+    let unrelated = create("unrelated");
+
+    let keep = Uuid::new_v4();
+    let remove = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let keep_blob = publish(
+        &files,
+        &key,
+        &contradictory.id,
+        keep,
+        b"retain contradictory",
+    );
+    let remove_blob = publish(
+        &files,
+        &key,
+        &pending.id,
+        remove,
+        b"finish pending deletion",
+    );
+    let other_blob = publish(&files, &key, &unrelated.id, other, b"retain unrelated");
+
+    contradictory.deletion_pending = true;
+    pending.active = false;
+    pending.deletion_pending = true;
+    for account in [&mut contradictory, &mut pending] {
+        fixture.accounts().update_account(account, None).unwrap();
+    }
+    let snapshot = |fixture: &Fixture, owner: &UserAccount, file: Uuid| {
+        let tx = fixture.db.begin_read().unwrap();
+        [
+            (USERS, owner.id.clone()),
+            (crate::metadata::USERNAMES, owner.username.clone()),
+            (
+                crate::metadata::FOLDERS,
+                crate::metadata::root_folder_id(&owner.id),
+            ),
+            (FILES, file.to_string()),
+        ]
+        .map(|(table, id)| {
+            tx.open_table(table)
+                .unwrap()
+                .get(id.as_str())
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_owned()
+        })
+    };
+    let before = snapshot(&fixture, &contradictory, keep);
+    let other_before = snapshot(&fixture, &unrelated, other);
+
+    // Check the tombstone transaction independently of the outer account check.
+    let error = files
+        .delete_with(
+            &contradictory.id,
+            keep,
+            || false,
+            |_| panic!("contradictory account must not commit a tombstone"),
+            None,
+            DeletionScope::PendingAccount,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("Contradictory account state"));
+    drop((files, fixture));
+
+    let blobs = data.join(BLOBS_DIR);
+    for _ in 0..2 {
+        let (files, fixture) = Files::start(Fixture::open_runtime(&data).unwrap(), false).unwrap();
+        assert_eq!(snapshot(&fixture, &contradictory, keep), before);
+        assert_eq!(snapshot(&fixture, &unrelated, other), other_before);
+        assert!(fixture.accounts().get_user(&pending.id).unwrap().is_none());
+        assert!(
+            fixture
+                .accounts()
+                .root_folder(&pending.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            files
+                .open_file(&key, &pending.id, remove)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!blobs.join(&remove_blob).exists());
+
+        for (owner, id, name, expected) in [
+            (
+                &contradictory.id,
+                keep,
+                &keep_blob,
+                b"retain contradictory".as_slice(),
+            ),
+            (
+                &unrelated.id,
+                other,
+                &other_blob,
+                b"retain unrelated".as_slice(),
+            ),
+        ] {
+            assert!(blobs.join(name).exists());
+            let (mut reader, _) = files.open_file(&key, owner, id).unwrap().unwrap();
+            let mut plain = Zeroizing::new(Vec::new());
+            reader.read_block(0, &mut plain).unwrap();
+            assert_eq!(plain.as_slice(), expected);
+        }
+        let tx = fixture.db.begin_read().unwrap();
+        assert!(tx.open_table(RETIRED).unwrap().is_empty().unwrap());
+    }
 }

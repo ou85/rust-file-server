@@ -121,6 +121,29 @@ fn require_active(tx: &WriteTransaction, owner: &str) -> Result<()> {
     Ok(())
 }
 
+fn pending_account(
+    users: &impl ReadableTable<&'static str, &'static str>,
+    owner: &str,
+) -> Result<UserAccount> {
+    let row = users.get(owner)?.ok_or("Account missing")?;
+    let user: UserAccount = serde_json::from_str(row.value())?;
+    if user.id != owner {
+        return Err("Account ID mismatch during deletion".into());
+    }
+    if user.active && user.deletion_pending {
+        return Err("Contradictory account state: active and pending deletion".into());
+    }
+    if user.active || !user.deletion_pending {
+        return Err("Account is not pending deletion".into());
+    }
+    Ok(user)
+}
+
+enum DeletionScope {
+    File,
+    PendingAccount,
+}
+
 impl Files {
     pub fn edit_files(
         &self,
@@ -218,6 +241,7 @@ impl Files {
         mutation: Option<&Mutation<'_>>,
     ) -> Result<()> {
         let tx = self.fixture.db.begin_read()?;
+        pending_account(&tx.open_table(USERS)?, owner)?;
         let mut ids = Vec::new();
         for row in tx.open_table(FILES)?.iter()? {
             let (id, row) = row?;
@@ -227,7 +251,14 @@ impl Files {
         }
         drop(tx);
         for id in ids {
-            self.delete(owner, id, &cancelled, mutation)?;
+            self.delete_with(
+                owner,
+                id,
+                &cancelled,
+                |_| Ok(()),
+                mutation,
+                DeletionScope::PendingAccount,
+            )?;
         }
         let tx = self.fixture.db.begin_write()?;
         authorize(&tx, mutation)?;
@@ -243,13 +274,7 @@ impl Files {
         }
         {
             let mut users = tx.open_table(USERS)?;
-            let user: UserAccount = {
-                let row = users.get(owner)?.ok_or("Account missing")?;
-                serde_json::from_str(row.value())?
-            };
-            if user.active || !user.deletion_pending {
-                return Err("Account is not pending deletion".into());
-            }
+            let user = pending_account(&users, owner)?;
             let mut folders = tx.open_table(crate::metadata::FOLDERS)?;
             let mut ids = Vec::new();
             for row in folders.iter()? {
@@ -762,7 +787,14 @@ impl Files {
         cancelled: impl Fn() -> bool,
         mutation: Option<&Mutation<'_>>,
     ) -> Result<bool> {
-        self.delete_with(owner, file, cancelled, |_| Ok(()), mutation)
+        self.delete_with(
+            owner,
+            file,
+            cancelled,
+            |_| Ok(()),
+            mutation,
+            DeletionScope::File,
+        )
     }
 
     fn delete_with(
@@ -772,10 +804,14 @@ impl Files {
         cancelled: impl Fn() -> bool,
         checkpoint: impl Fn(&str) -> io::Result<()>,
         mutation: Option<&Mutation<'_>>,
+        scope: DeletionScope,
     ) -> Result<bool> {
         let mut tx = self.fixture.db.begin_write()?;
         authorize(&tx, mutation)?;
         tx.set_durability(Durability::Immediate)?;
+        if matches!(scope, DeletionScope::PendingAccount) {
+            pending_account(&tx.open_table(USERS)?, owner)?;
+        }
         let name = {
             let mut files = tx.open_table(FILES)?;
             let id = file.to_string();
