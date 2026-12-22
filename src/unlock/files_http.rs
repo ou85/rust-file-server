@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    config::PublicOrigin,
     domain::{ChangePasswordRequest, LoginRequest},
     key_store::files::Files,
     web::{inline_safe, parse_single_range, secure_file_headers},
@@ -38,6 +39,7 @@ struct Service {
     login_limits: Arc<LoginLimits>,
     cookie_name: &'static str,
     cookie_path: &'static str,
+    public_origin: Option<PublicOrigin>,
 }
 
 struct Job {
@@ -131,7 +133,12 @@ fn mutation_error(error: Box<dyn Error>) -> StatusCode {
 }
 
 impl Service {
-    fn new(gate: Arc<Gate>, files: Arc<Files>, experimental: bool) -> Self {
+    fn new(
+        gate: Arc<Gate>,
+        files: Arc<Files>,
+        experimental: bool,
+        public_origin: Option<PublicOrigin>,
+    ) -> Self {
         Self {
             account_lock: Arc::default(),
             account_operations: Arc::default(),
@@ -144,9 +151,24 @@ impl Service {
                 "rfs_session"
             },
             cookie_path: if experimental { "/experimental" } else { "/" },
+            public_origin,
             permits: Arc::new(Semaphore::new(16)),
             login_limits: Arc::default(),
         }
+    }
+
+    fn session_cookie(&self, token: &str, expire: bool) -> HttpResult<HeaderValue> {
+        let secure = if self.public_origin.is_some() {
+            "; Secure"
+        } else {
+            ""
+        };
+        let expires = if expire { "; Max-Age=0" } else { "" };
+        HeaderValue::from_str(&format!(
+            "{}={token}; Path={}; HttpOnly; SameSite=Strict{secure}{expires}",
+            self.cookie_name, self.cookie_path
+        ))
+        .map_err(internal)
     }
 
     fn admit(
@@ -212,11 +234,16 @@ impl Service {
 
 #[cfg(test)]
 fn routes(gate: Arc<Gate>, files: Arc<Files>) -> Router {
-    file_routes(gate, files, true)
+    file_routes(gate, files, true, None)
 }
 
-pub(super) fn file_routes(gate: Arc<Gate>, files: Arc<Files>, experimental: bool) -> Router {
-    let service = Service::new(gate, files, experimental);
+pub(super) fn file_routes(
+    gate: Arc<Gate>,
+    files: Arc<Files>,
+    experimental: bool,
+    public_origin: Option<PublicOrigin>,
+) -> Router {
+    let service = Service::new(gate, files, experimental, public_origin);
     let (login_path, file_path) = if experimental {
         ("/experimental/login", "/experimental/files/{id}")
     } else {
@@ -414,17 +441,13 @@ fn locked_page() -> Response {
     Html("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>RSFS · Locked</title><main><h1>Storage is Locked</h1><p>Unlock storage using the local control socket.</p></main></html>").into_response()
 }
 
-async fn logout(State(service): State<Service>, jar: CookieJar) -> Response {
+async fn logout(State(service): State<Service>, jar: CookieJar) -> HttpResult<Response> {
     if let Some(cookie) = jar.get(service.cookie_name) {
         let _state = service.gate.lifecycle.lock().unwrap();
         service.gate.sessions.remove(cookie.value());
     }
-    let cookie = HeaderValue::from_str(&format!(
-        "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
-        service.cookie_name
-    ))
-    .unwrap();
-    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
+    let cookie = service.session_cookie("", true)?;
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
 async fn change_password(
@@ -501,11 +524,7 @@ async fn change_password(
 }
 
 fn session_response(service: &Service, (token, csrf): (String, String)) -> HttpResult<Response> {
-    let cookie = HeaderValue::from_str(&format!(
-        "{}={token}; Path={}; HttpOnly; SameSite=Strict",
-        service.cookie_name, service.cookie_path
-    ))
-    .map_err(internal)?;
+    let cookie = service.session_cookie(&token, false)?;
     let mut response = (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response();
     response.headers_mut().insert(
         csrf::TOKEN_HEADER,

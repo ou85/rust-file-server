@@ -1,5 +1,5 @@
 use super::*;
-use axum::body::to_bytes;
+use axum::{body::to_bytes, http::Method};
 use rust_file_server::rfs2_keys::Profile;
 use tower::ServiceExt;
 
@@ -44,7 +44,8 @@ async fn production_browser_lists_owned_metadata_and_respects_lock() {
         .finish(|| false, None)
         .unwrap();
     let gate = Arc::new(Gate::new());
-    let app = runtime_router(gate.clone(), false).merge(file_routes(gate.clone(), files, false));
+    let app =
+        runtime_router(gate.clone(), false).merge(file_routes(gate.clone(), files, false, None));
     assert_eq!(
         request(app.clone(), "GET", "/files", None, None, Body::empty())
             .await
@@ -480,6 +481,7 @@ async fn production_runtime_keeps_fixture_routes_unreachable() {
         gate.clone(),
         Arc::new(files),
         false,
+        None,
     ));
     async fn status(app: &Router, method: &str, path: &str) -> StatusCode {
         request(app.clone(), method, path, None, None, Body::empty())
@@ -535,6 +537,7 @@ async fn production_runtime_keeps_fixture_routes_unreachable() {
     assert_eq!(login.status(), StatusCode::NO_CONTENT);
     let header = login.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(header.contains("; Path=/;"));
+    assert!(!header.contains("; Secure"));
     let cookie = &BrowserSession::from_response(&login);
     assert_eq!(
         request(app.clone(), "PUT", &path, cookie, None, Body::from("RFS2"))
@@ -637,6 +640,7 @@ async fn production_login_and_file_access_enforce_account_boundaries() {
         gate.clone(),
         Arc::new(files),
         false,
+        None,
     ));
     assert!(gate.begin_unlock());
     assert!(gate.finish_unlock(Some(fixture.unlock_key(master).unwrap())));
@@ -853,8 +857,12 @@ async fn production_admin_manages_accounts_and_enforces_authorization() {
     let (files, fixture) = Files::start(Fixture::open_runtime(&data).unwrap(), false).unwrap();
     let files = Arc::new(files);
     let gate = Arc::new(Gate::new());
-    let app =
-        runtime_router(gate.clone(), false).merge(file_routes(gate.clone(), files.clone(), false));
+    let app = runtime_router(gate.clone(), false).merge(file_routes(
+        gate.clone(),
+        files.clone(),
+        false,
+        None,
+    ));
     let send = |method: &'static str,
                 path: String,
                 cookie: Option<BrowserSession>,
@@ -1109,7 +1117,7 @@ async fn stale_session_cannot_mutate_metadata_or_publish_upload() {
     let session = gate.sessions.access(&token).unwrap();
     assert!(gate.finish_unlock(Some(key)));
     let root = gate.lifecycle.lock().unwrap().key.clone().unwrap();
-    let app = file_routes(gate.clone(), files.clone(), false);
+    let app = file_routes(gate.clone(), files.clone(), false, None);
     let cookie = BrowserSession {
         cookie: format!("rfs_session={token}"),
         csrf,
@@ -1288,7 +1296,7 @@ async fn transfer_progress_refreshes_sessions_and_expired_uploads_cannot_commit(
     assert!(gate.begin_unlock());
     assert!(gate.finish_unlock(Some(key)));
     let root = gate.lifecycle.lock().unwrap().key.clone().unwrap();
-    let app = file_routes(gate.clone(), files.clone(), false);
+    let app = file_routes(gate.clone(), files.clone(), false, None);
     let (token, csrf) = gate.sessions.create(&owner).unwrap();
     let cookie = BrowserSession {
         cookie: format!("rfs_session={token}"),
@@ -1383,7 +1391,7 @@ async fn login_limits_use_tcp_peer_and_separate_verification_from_file_jobs() {
     assert!(gate.begin_unlock());
     assert!(gate.finish_unlock(Some(fixture.unlock_key(master).unwrap())));
     let files = Arc::new(files);
-    let service = Service::new(gate.clone(), files.clone(), false);
+    let service = Service::new(gate.clone(), files.clone(), false, None);
     let peer = SocketAddr::from(([192, 0, 2, 1], 1024));
     let request_for = |peer, forwarded| {
         browser(Request::post("/login"), None)
@@ -1438,7 +1446,7 @@ async fn login_limits_use_tcp_peer_and_separate_verification_from_file_jobs() {
     assert!(service.admit(Some(&jar)).is_ok());
     drop((first, second));
 
-    let app = file_routes(gate, files, false);
+    let app = file_routes(gate, files, false, None);
     for port in 1024..1029 {
         let mut request = request_for(SocketAddr::new(peer.ip(), port), "203.0.113.3");
         *request.body_mut() = Body::from(r#"{"username":"unknown-user","password":"invalid"}"#);
@@ -1513,7 +1521,7 @@ async fn csrf_is_session_bound_and_rejects_uploads_before_polling_the_body() {
         cookie: format!("rfs_session={token}"),
         csrf,
     };
-    let app = file_routes(gate.clone(), Arc::new(files), false);
+    let app = file_routes(gate.clone(), Arc::new(files), false, None);
 
     for (path, origin, token) in [
         ("/login", None, None),
@@ -1565,6 +1573,130 @@ async fn csrf_is_session_bound_and_rejects_uploads_before_polling_the_body() {
     let logout = request(app, "POST", "/logout", &session, None, Body::empty()).await;
     assert_eq!(logout.status(), StatusCode::NO_CONTENT);
     assert!(!gate.sessions.is_live(&token));
+    drop(fixture);
+    fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn public_origin_protects_sessions_and_keeps_range_transfers_working() {
+    let data = std::env::temp_dir().join(format!("rfs2-public-origin-{}", Uuid::new_v4()));
+    let master = b"synthetic public origin master";
+    crate::key_store::init_fixture(&data, master, Profile::STANDARD, None).unwrap();
+    let fixture = Fixture::open(&data).unwrap();
+    let hash = crate::auth::hash_password("temporary-password").unwrap();
+    let mut user = fixture.add_login_test_account(
+        master,
+        "proxied-reader",
+        &hash,
+        crate::domain::UserRole::User,
+        true,
+    );
+    user.password_change_required = true;
+    fixture.accounts().update_account(&mut user, None).unwrap();
+    let gate = Arc::new(Gate::new());
+    assert!(gate.begin_unlock());
+    assert!(gate.finish_unlock(Some(fixture.unlock_key(master).unwrap())));
+    let (files, fixture) = Files::start(fixture, true).unwrap();
+    let origin = "https://files.example:8443";
+    let app = file_routes(
+        gate,
+        Arc::new(files),
+        false,
+        Some(PublicOrigin::parse(origin).unwrap()),
+    );
+    let proxied = |method: Method, path: &str, source: &str, session: Option<&BrowserSession>| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:8082")
+            .header(header::ORIGIN, source)
+            .header(
+                "Forwarded",
+                "host=files.example:8443;proto=https;for=203.0.113.1",
+            )
+            .header("X-Forwarded-Host", "files.example:8443")
+            .header("X-Forwarded-Proto", "https")
+            .header("X-Forwarded-For", "203.0.113.1")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+        if let Some(session) = session {
+            request
+                .header(header::COOKIE, &session.cookie)
+                .header(csrf::TOKEN_HEADER, &session.csrf)
+        } else {
+            request
+        }
+    };
+
+    let bad = proxied(Method::POST, "/login", "http://127.0.0.1:8082", None)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(bad).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let login = proxied(Method::POST, "/login", origin, None)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"username":"proxied-reader","password":"temporary-password"}"#,
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(login).await.unwrap();
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("; Secure")
+    );
+    let session = BrowserSession::from_response(&response);
+
+    let change = proxied(Method::POST, "/change-password", origin, Some(&session))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"password":"new-browser-password","confirmation":"new-browser-password"}"#,
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(change).await.unwrap();
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("; Secure")
+    );
+    let session = BrowserSession::from_response(&response);
+
+    let path = format!("/files/{}", Uuid::new_v4());
+    let wrong_port = proxied(Method::PUT, &path, "https://files.example", Some(&session))
+        .body(Body::from("abcdef"))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(wrong_port).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let upload = proxied(Method::PUT, &path, origin, Some(&session))
+        .body(Body::from_stream(stream::iter([Ok::<_, io::Error>(
+            Bytes::from_static(b"abcdef"),
+        )])))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(upload).await.unwrap().status(),
+        StatusCode::CREATED
+    );
+    let download = Request::get(&path)
+        .header(header::COOKIE, &session.cookie)
+        .header(header::RANGE, "bytes=1-3")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(download).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(to_bytes(response.into_body(), 3).await.unwrap(), "bcd");
+
+    let logout = proxied(Method::POST, "/logout", origin, Some(&session))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(logout).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.contains("; Secure") && cookie.contains("; Max-Age=0"));
     drop(fixture);
     fs::remove_dir_all(data).unwrap();
 }

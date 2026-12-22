@@ -1,5 +1,6 @@
 use crate::{
     auth::{Session, SessionStore},
+    config::HttpConfig,
     key_store::{Fixture, files::Files},
 };
 use axum::{
@@ -522,7 +523,7 @@ async fn control(
 async fn serve(
     data: PathBuf,
     socket: PathBuf,
-    address: &str,
+    http_config: HttpConfig,
     experimental: bool,
     strict: bool,
     scrub_rate: u64,
@@ -598,11 +599,16 @@ async fn serve(
             crate::terminal_output::status("FAIL", "Control socket could not be opened");
         }
     })?;
-    let tcp = TcpListener::bind(address).await.inspect_err(|_| {
-        if display {
-            crate::terminal_output::status("FAIL", "HTTP listener could not be opened");
-        }
-    })?;
+    let tcp = TcpListener::bind(&http_config.address)
+        .await
+        .inspect_err(|_| {
+            if display {
+                crate::terminal_output::status("FAIL", "HTTP listener could not be opened");
+            }
+        })?;
+    if http_config.public_origin.is_none() {
+        eprintln!("WARNING: PUBLIC_ORIGIN is unset. HTTP transport is not encrypted.");
+    }
     let kind = if experimental {
         "experimental HTTP"
     } else {
@@ -626,6 +632,7 @@ async fn serve(
         gate.clone(),
         files,
         experimental,
+        http_config.public_origin,
     ));
     let mut http = tokio::spawn(
         axum::serve(
@@ -675,9 +682,9 @@ async fn serve(
 }
 
 pub async fn serve_production(args: &[String]) -> Result<()> {
-    let (data, address, socket) = crate::config::server_args(args)?;
+    let (data, http_config, socket) = crate::config::server_args(args)?;
     let socket = socket.unwrap_or_else(|| data.join("control.sock"));
-    serve(data, socket, &address, false, true, 1_048_576).await
+    serve(data, socket, http_config, false, true, 1_048_576).await
 }
 
 pub fn handles(command: &str) -> bool {
@@ -727,7 +734,7 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
         return serve(
             data,
             path,
-            &format!("127.0.0.1:{}", port.unwrap_or(3000)),
+            HttpConfig::new(true, port.unwrap_or(3000), crate::config::public_origin()?),
             true,
             strict,
             scrub_rate.unwrap_or(1_048_576),

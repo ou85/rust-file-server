@@ -98,11 +98,6 @@ impl Output {
         }
     }
 
-    fn port(&mut self, phase: &str) -> u16 {
-        self.through(&format!("{phase}, HTTP on 0.0.0.0:"));
-        self.port_suffix()
-    }
-
     fn port_suffix(&mut self) -> u16 {
         let port = self.through("\n").trim().parse().unwrap();
         assert_ne!(port, 3000, "PORT=0 should select an ephemeral port");
@@ -177,6 +172,7 @@ fn command(executable: &Path) -> Command {
     command
         .current_dir(std::env::temp_dir())
         .env_remove("PORT")
+        .env_remove("PUBLIC_ORIGIN")
         .env_remove("RFS_DATA_DIR");
     command
 }
@@ -241,6 +237,7 @@ fn terminal_and_service_startup_use_application_directory() {
         writeln!(terminal.input, "{MASTER}").unwrap();
         let output = terminal.output.through("HTTP listening on 0.0.0.0:");
         assert!(output.contains("\x1b[32m[ OK ]\x1b[0m Storage unlocked"));
+        assert!(output.contains("HTTP transport is not encrypted"));
         assert!(!output.contains(MASTER), "master password was echoed");
         let port = terminal.output.port_suffix();
         readiness(port, 204);
@@ -259,6 +256,11 @@ fn terminal_and_service_startup_use_application_directory() {
     }
     assert!(socket.exists(), "SIGKILL should leave a stale socket");
 
+    fs::write(
+        app.0.join(".env"),
+        "PORT=0\nPUBLIC_ORIGIN=https://files.example:8443\n",
+    )
+    .unwrap();
     let mut server = Process(
         command(&executable)
             .stdin(Stdio::null())
@@ -266,7 +268,9 @@ fn terminal_and_service_startup_use_application_directory() {
             .spawn()
             .unwrap(),
     );
-    let port = Output::new(server.0.stdout.take().unwrap()).port("Locked");
+    let mut output = Output::new(server.0.stdout.take().unwrap());
+    output.through("Locked, HTTP on 127.0.0.1:");
+    let port = output.port_suffix();
     readiness(port, 503);
     let mut unlock = command(&executable);
     unlock.arg("unlock");
@@ -284,13 +288,18 @@ fn terminal_and_service_startup_use_application_directory() {
     let login = format!(r#"{{"username":"operator","password":"{ADMIN}"}}"#);
     write!(
         stream,
-        "POST /login HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{login}",
+        "POST /login HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: https://files.example:8443\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{login}",
         login.len()
     )
     .unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 204 "), "{response}");
+    assert!(
+        response
+            .lines()
+            .any(|line| line.starts_with("set-cookie:") && line.contains("; Secure"))
+    );
     assert!(command(&executable).arg("lock").status().unwrap().success());
     readiness(port, 503);
     // The child is still ours and has not been reaped, so the PID cannot be reused.

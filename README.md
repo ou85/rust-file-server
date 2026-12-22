@@ -96,10 +96,50 @@ bytes. Passwords are entered with echo disabled.
 On a terminal, `./filesrv` asks for the master password before opening
 the HTTP listener. The OS environment takes precedence over `.env`;
 the default address is `0.0.0.0:3000`. Use `--local` for loopback.
+When `PUBLIC_ORIGIN` is unset, the server logs a warning that HTTP transport
+is unencrypted.
 On a non-interactive launch, such as systemd, the server starts Locked.
 Run `./filesrv unlock` with a terminal to unlock it. The commands
 `status`, `unlock` and `lock` use `data/control.sock` by default.
 Override the path with `--socket PATH` when needed.
+
+### HTTPS through a local reverse proxy
+
+Set `PUBLIC_ORIGIN` in the `.env` beside the executable to the browser-facing
+HTTPS scheme, hostname and optional port. Omit the trailing slash and path.
+The OS environment overrides both `PUBLIC_ORIGIN` and `PORT` independently.
+This mode binds the HTTP backend to `127.0.0.1:PORT`, adds `Secure` to
+session cookies and checks browser mutation origins against `PUBLIC_ORIGIN`.
+The reverse proxy terminates TLS and passes through the browser's `Origin`
+and `X-CSRF-Token` headers. Local health and readiness probes can still use
+`http://127.0.0.1:PORT/health` and `http://127.0.0.1:PORT/ready`.
+
+**Caddy.** With `PORT=8082` and
+`PUBLIC_ORIGIN=https://files.example.com`, add the site to your Caddyfile.
+Use the DNS name and certificate setup for your deployment.
+[Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy),
+[Caddy automatic HTTPS](https://caddyserver.com/docs/automatic-https)
+
+```caddyfile
+files.example.com {
+    reverse_proxy 127.0.0.1:8082
+}
+```
+
+**Tailscale Serve.** With `PORT=8082` and tailnet HTTPS enabled, set
+`PUBLIC_ORIGIN` to the node's Serve HTTPS URL, for example
+`https://fileserver.example-tailnet.ts.net`. Serve the backend at the URL
+root and use `tailscale serve status` to confirm the exact public hostname
+and port. [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+```bash
+tailscale serve --bg http://127.0.0.1:8082
+```
+
+Login quotas use the backend TCP source IP. Users connecting through the
+same loopback proxy share the 20-attempts-per-minute IP quota, and attempts
+for the same username share its five-attempts-per-minute quota. RFS ignores
+`Forwarded` and `X-Forwarded-*` headers.
 
 Run the Linux startup integration test with `cargo test --locked --test startup`.
 It uses temporary storage, a system PTY, and local HTTP and Unix sockets.

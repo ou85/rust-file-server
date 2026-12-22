@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+use axum::http::uri::Authority;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -10,6 +14,7 @@ pub enum ConfigError {
     ExecutablePath(std::io::Error),
     MissingExecutableDirectory,
     InvalidPort(String),
+    InvalidPublicOrigin,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -30,6 +35,9 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "PORT must be an integer between 0 and 65535; received {value:?}"
             ),
+            Self::InvalidPublicOrigin => f.write_str(
+                "PUBLIC_ORIGIN must be an HTTPS origin such as https://files.example.com:8443, with no credentials, path, query or fragment",
+            ),
         }
     }
 }
@@ -44,7 +52,83 @@ impl std::error::Error for ConfigError {
     }
 }
 
-pub fn server_args(args: &[String]) -> Result<(PathBuf, String, Option<PathBuf>), ConfigError> {
+#[derive(Debug)]
+pub struct HttpConfig {
+    pub address: String,
+    pub public_origin: Option<PublicOrigin>,
+}
+
+impl HttpConfig {
+    pub fn new(local_only: bool, port: u16, public_origin: Option<PublicOrigin>) -> Self {
+        Self {
+            address: format_bind_address(local_only || public_origin.is_some(), port),
+            public_origin,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicOrigin(Authority);
+
+impl PublicOrigin {
+    pub fn parse(value: &str) -> Result<Self, ConfigError> {
+        let (scheme, value) = value
+            .split_once("://")
+            .ok_or(ConfigError::InvalidPublicOrigin)?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(ConfigError::InvalidPublicOrigin);
+        }
+        let authority = parse_authority(value).ok_or(ConfigError::InvalidPublicOrigin)?;
+        if !valid_origin_host(authority.host()) {
+            return Err(ConfigError::InvalidPublicOrigin);
+        }
+        Ok(Self(authority))
+    }
+
+    pub fn authority(&self) -> &Authority {
+        &self.0
+    }
+}
+
+pub(crate) fn parse_authority(value: &str) -> Option<Authority> {
+    let authority: Authority = value.parse().ok()?;
+    if value.contains('@')
+        || authority.host().is_empty()
+        || (authority.host() != authority.as_str() && authority.port_u16().is_none())
+    {
+        return None;
+    }
+    Some(authority)
+}
+
+fn valid_origin_host(host: &str) -> bool {
+    if let Some(ip) = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        return ip.parse::<Ipv6Addr>().is_ok();
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| !label.bytes().all(|byte| byte.is_ascii_digit()))
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+pub fn server_args(args: &[String]) -> Result<(PathBuf, HttpConfig, Option<PathBuf>), ConfigError> {
     let mut local_only = false;
     let mut data_dir = None;
     let mut socket = None;
@@ -90,7 +174,8 @@ pub fn server_args(args: &[String]) -> Result<(PathBuf, String, Option<PathBuf>)
             .unwrap_or_else(default_data_dir)?,
     };
 
-    Ok((data_dir, bind_address(local_only)?, socket))
+    let dotenv = default_data_dir()?.with_file_name(".env");
+    Ok((data_dir, http_config_from(local_only, &dotenv)?, socket))
 }
 
 pub fn recovery_data_dir(args: &[String]) -> Result<PathBuf, ConfigError> {
@@ -104,31 +189,54 @@ pub fn recovery_data_dir(args: &[String]) -> Result<PathBuf, ConfigError> {
     }
 }
 
-fn bind_address(local_only: bool) -> Result<String, ConfigError> {
-    let dotenv = default_data_dir()?.with_file_name(".env");
-    bind_address_from(local_only, &dotenv)
+fn http_config_from(local_only: bool, dotenv: &Path) -> Result<HttpConfig, ConfigError> {
+    let port = setting("PORT", dotenv)?.unwrap_or_else(|| "3000".to_owned());
+    Ok(HttpConfig::new(
+        local_only,
+        parse_port(port)?,
+        public_origin_from(dotenv)?,
+    ))
 }
 
-fn bind_address_from(local_only: bool, dotenv: &std::path::Path) -> Result<String, ConfigError> {
-    let port = match std::env::var("PORT") {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => dotenvy::from_path_iter(dotenv)
-            .ok()
-            .and_then(|mut entries| {
-                entries.find_map(|entry| {
-                    let (name, value) = entry.ok()?;
-                    (name == "PORT").then_some(value)
-                })
-            })
-            .unwrap_or_else(|| "3000".to_owned()),
+pub fn public_origin() -> Result<Option<PublicOrigin>, ConfigError> {
+    public_origin_from(&default_data_dir()?.with_file_name(".env"))
+}
+
+fn public_origin_from(dotenv: &Path) -> Result<Option<PublicOrigin>, ConfigError> {
+    setting("PUBLIC_ORIGIN", dotenv)?
+        .as_deref()
+        .map(PublicOrigin::parse)
+        .transpose()
+}
+
+fn setting(name: &'static str, dotenv: &Path) -> Result<Option<String>, ConfigError> {
+    match std::env::var(name) {
+        Ok(value) => return Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => {}
         Err(source) => {
-            return Err(ConfigError::Environment {
-                name: "PORT",
-                source,
-            });
+            return Err(ConfigError::Environment { name, source });
         }
-    };
-    Ok(format_bind_address(local_only, parse_port(port)?))
+    }
+    if let Ok(entries) = dotenvy::from_path_iter(dotenv) {
+        for entry in entries {
+            match entry {
+                Ok((key, value)) if key == name => return Ok(Some(value)),
+                Err(dotenvy::Error::LineParse(line, _)) if name == "PUBLIC_ORIGIN" => {
+                    let line = line.trim_start();
+                    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+                    if line
+                        .split(|ch: char| ch == '=' || ch.is_whitespace())
+                        .next()
+                        == Some(name)
+                    {
+                        return Err(ConfigError::InvalidPublicOrigin);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn format_bind_address(local_only: bool, port: u16) -> String {
@@ -152,6 +260,7 @@ pub fn usage() -> String {
     format!(
         "Usage: {} [--local] [--data-dir <PATH>] [--socket PATH]\n\n\
          By default the server listens on 0.0.0.0 and stores data next to the executable.\n\
+         PUBLIC_ORIGIN=https://HOST[:PORT] requires loopback behind an HTTPS proxy.\n\
          --local            listen only on 127.0.0.1\n\
          --data-dir <PATH>  data directory (also configurable with RFS_DATA_DIR)\n\
          --socket PATH      Unix control socket (default data/control.sock)\n\
@@ -170,7 +279,7 @@ pub fn usage() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, bind_address_from, parse_port};
+    use super::{ConfigError, PublicOrigin, http_config_from, parse_port};
 
     #[test]
     fn invalid_configuration_has_actionable_errors() {
@@ -187,39 +296,84 @@ mod tests {
     }
 
     #[test]
-    fn runtime_port_reads_synthetic_dotenv_with_os_precedence() {
+    fn runtime_http_config_reads_dotenv_with_os_precedence() {
         const EXPECTED: &str = "RFS_TEST_EXPECTED_ADDRESS";
         if let Some(expected) = std::env::var_os(EXPECTED) {
-            assert_eq!(
-                bind_address_from(true, std::path::Path::new(".env")).unwrap(),
-                expected.to_str().unwrap()
-            );
+            let config = http_config_from(false, std::path::Path::new(".env"));
+            if expected == "invalid" {
+                assert!(matches!(config, Err(ConfigError::InvalidPublicOrigin)));
+            } else {
+                let config = config.unwrap();
+                assert_eq!(config.address, expected.to_str().unwrap());
+                assert_eq!(
+                    config
+                        .public_origin
+                        .as_ref()
+                        .map(|origin| origin.authority().as_str()),
+                    std::env::var("RFS_TEST_EXPECTED_ORIGIN").ok().as_deref()
+                );
+            }
             assert!(std::env::var_os("RFS_TEST_DOTENV_ONLY").is_none());
             return;
         }
         let dir = std::env::temp_dir().join(format!("rfs-dotenv-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(
-            dir.join(".env"),
-            "PORT='41414'\nRFS_TEST_DOTENV_ONLY=synthetic\n",
-        )
-        .unwrap();
-        for (port, expected) in [
-            (None, "127.0.0.1:41414"),
-            (Some("42424"), "127.0.0.1:42424"),
+        for (dotenv_origin, port, os_origin, expected, origin) in [
+            ("", None, None, "0.0.0.0:41414", None),
+            (
+                "PUBLIC_ORIGIN='https://files.example:8443'\n",
+                None,
+                None,
+                "127.0.0.1:41414",
+                Some("files.example:8443"),
+            ),
+            (
+                "PUBLIC_ORIGIN=http://invalid.example\n",
+                Some("42424"),
+                Some("https://proxy.example"),
+                "127.0.0.1:42424",
+                Some("proxy.example"),
+            ),
+            (
+                "PUBLIC_ORIGIN=https://files.example\n",
+                None,
+                Some(""),
+                "invalid",
+                None,
+            ),
+            (
+                "PUBLIC_ORIGIN='https://files.example\n",
+                None,
+                None,
+                "invalid",
+                None,
+            ),
         ] {
+            std::fs::write(
+                dir.join(".env"),
+                format!("PORT='41414'\nRFS_TEST_DOTENV_ONLY=synthetic\n{dotenv_origin}"),
+            )
+            .unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .current_dir(&dir)
                 .args([
                     "--exact",
-                    "config::tests::runtime_port_reads_synthetic_dotenv_with_os_precedence",
+                    "config::tests::runtime_http_config_reads_dotenv_with_os_precedence",
                 ])
                 .env(EXPECTED, expected)
                 .env_remove("PORT")
+                .env_remove("PUBLIC_ORIGIN")
+                .env_remove("RFS_TEST_EXPECTED_ORIGIN")
                 .env_remove("RFS_TEST_DOTENV_ONLY");
             if let Some(port) = port {
                 child.env("PORT", port);
+            }
+            if let Some(os_origin) = os_origin {
+                child.env("PUBLIC_ORIGIN", os_origin);
+            }
+            if let Some(origin) = origin {
+                child.env("RFS_TEST_EXPECTED_ORIGIN", origin);
             }
             let output = child.output().unwrap();
             assert!(
@@ -229,6 +383,41 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn public_origin_requires_an_https_host_and_optional_port_only() {
+        for valid in [
+            "https://files.example",
+            "https://127.0.0.1:8443",
+            "https://[::1]",
+            "https://node.tailnet.ts.net",
+        ] {
+            assert!(PublicOrigin::parse(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "http://files.example",
+            "files.example",
+            "https://",
+            "https://files.example/",
+            "https://files.example?x",
+            "https://files.example#x",
+            "https://user@files.example",
+            "https://files.example:65536",
+            "https://files.example:",
+            "https://bad..example",
+            "https://[not-ipv6]",
+            "https://999.999.999.999",
+        ] {
+            assert!(
+                matches!(
+                    PublicOrigin::parse(invalid),
+                    Err(ConfigError::InvalidPublicOrigin)
+                ),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
