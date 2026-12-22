@@ -403,20 +403,47 @@ impl Files {
         // start. flock and Redb exclude every other process.
         let fixture = Arc::new(fixture);
         let mut files = Self::open_store(fixture.clone(), experimental)?;
-        eprintln!(
-            "{}",
-            files
-                .reconcile(|_| Ok(()))?
-                .summary("startup structural scan")
-        );
+        let mut report = files.reconcile(|_| Ok(()))?;
         if files.production {
             for account in files.accounts().list_users()? {
-                if account.deletion_pending
-                    && let Err(error) = files.finish_account_deletion(&account.id, || false)
-                {
-                    eprintln!("Pending account deletion {}: {error}", account.id);
+                if account.deletion_pending {
+                    match files.finish_account_deletion(&account.id, || false) {
+                        Ok(()) => report.recovered += 1,
+                        Err(error) => {
+                            report.io_errors += 1;
+                            eprintln!("Pending account deletion {}: {error}", account.id);
+                        }
+                    }
                 }
             }
+        }
+        if !experimental && crate::terminal_output::interactive() {
+            let details = if report.defects == 0 && report.io_errors == 0 {
+                "no structural errors".to_owned()
+            } else {
+                format!(
+                    "{} structural defects, {} I/O errors",
+                    report.defects, report.io_errors
+                )
+            };
+            let recovered = if report.recovered > 0 {
+                format!(", {} recovery entries processed", report.recovered)
+            } else {
+                String::new()
+            };
+            let level = if report.defects > 0 || report.io_errors > 0 {
+                "FAIL"
+            } else if report.recovered > 0 {
+                "WARN"
+            } else {
+                " OK "
+            };
+            crate::terminal_output::status(
+                level,
+                &format!("{} files found, {details}{recovered}", report.published),
+            );
+        } else {
+            eprintln!("{}", report.summary("startup structural scan"));
         }
         Ok((files, fixture))
     }
@@ -501,10 +528,35 @@ impl Files {
                     .map(|(id, row)| (id.value().to_owned(), row.value().to_owned()))
             };
             let Some((id, row)) = next else {
-                eprintln!("{}", report.summary("background scrub"));
+                if crate::terminal_output::interactive() {
+                    let level = if report.defects > 0 || report.io_errors > 0 {
+                        "FAIL"
+                    } else {
+                        " OK "
+                    };
+                    let suffix = if report.defects > 0 || report.io_errors > 0 {
+                        format!(
+                            ", {} defects, {} I/O errors",
+                            report.defects, report.io_errors
+                        )
+                    } else {
+                        String::new()
+                    };
+                    crate::terminal_output::status(
+                        level,
+                        &format!(
+                            "Integrity check: {} files, {} blocks verified{suffix}",
+                            report.published, report.blocks
+                        ),
+                    );
+                    crate::terminal_output::separator();
+                } else {
+                    eprintln!("{}", report.summary("background scrub"));
+                }
                 return Ok(());
             };
             let mut name = format!("file {id:?}");
+            let mut verified_blocks = 0;
             let result = (|| -> Result<bool> {
                 let file = canonical_uuid(&id).ok_or("Invalid published file ID")?;
                 let record: Record =
@@ -518,7 +570,7 @@ impl Files {
                     }
                     reader.read_block(index, &mut buffer)?;
                     buffer.as_mut_slice().zeroize();
-                    report.blocks += 1;
+                    verified_blocks += 1;
                 }
                 Ok(true)
             })();
@@ -530,7 +582,10 @@ impl Files {
                 .is_some_and(|current| current.value() == row)
             {
                 match result {
-                    Ok(true) => report.published += 1,
+                    Ok(true) => {
+                        report.published += 1;
+                        report.blocks += verified_blocks;
+                    }
                     Ok(false) => return Ok(()),
                     Err(error) => report.error(&name, &*error),
                 }

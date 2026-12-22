@@ -9,6 +9,7 @@ mod init_cli;
 mod key_cli;
 mod key_store;
 mod metadata;
+mod terminal_output;
 mod tools;
 mod unlock;
 mod web;

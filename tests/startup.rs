@@ -234,11 +234,20 @@ fn terminal_and_service_startup_use_application_directory() {
     let socket = app.0.join("data/control.sock");
     {
         let mut terminal = Terminal::spawn(command(&executable));
-        terminal.reply("Master password: ", MASTER);
-        let output = terminal.output.through("Unlocked, HTTP on 0.0.0.0:");
+        let startup = terminal.output.through("Master password: ");
+        assert!(startup.contains("RUST FILE SERVER"));
+        assert!(startup.contains("\x1b[32m[ OK ]\x1b[0m Storage opened"));
+        assert!(startup.contains("0 files found, no structural errors"));
+        writeln!(terminal.input, "{MASTER}").unwrap();
+        let output = terminal.output.through("HTTP listening on 0.0.0.0:");
+        assert!(output.contains("\x1b[32m[ OK ]\x1b[0m Storage unlocked"));
         assert!(!output.contains(MASTER), "master password was echoed");
         let port = terminal.output.port_suffix();
         readiness(port, 204);
+        let integrity = terminal
+            .output
+            .through("Integrity check: 0 files, 0 blocks verified");
+        assert!(integrity.contains("\x1b[32m[ OK ]\x1b[0m"));
         assert!(
             fs::symlink_metadata(&socket)
                 .unwrap()

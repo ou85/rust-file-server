@@ -377,6 +377,12 @@ impl Scrub {
                     }
                 });
                 if let Err(error) = result {
+                    if crate::terminal_output::interactive() {
+                        crate::terminal_output::status(
+                            "FAIL",
+                            "Integrity check could not complete",
+                        );
+                    }
                     eprintln!("RFS2 background scrub interrupted: {error}");
                 }
                 // Release the key before acknowledging drain via the watch receiver.
@@ -477,7 +483,15 @@ async fn serve(
     strict: bool,
     scrub_rate: u64,
 ) -> Result<()> {
-    secure_memory::configure(strict)?;
+    let display = !experimental && crate::terminal_output::interactive();
+    if display {
+        crate::terminal_output::header();
+    }
+    secure_memory::configure(strict).inspect_err(|_| {
+        if display {
+            crate::terminal_output::status("FAIL", "Memory protection could not be configured");
+        }
+    })?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let initialized = tokio::task::spawn_blocking(move || {
@@ -488,38 +502,73 @@ async fn serve(
                 Fixture::open_runtime(&data)?
             };
             fixture.check_key_file()?;
+            if display {
+                crate::terminal_output::status(" OK ", "Storage opened");
+            }
             Files::start(fixture, experimental)
         })()
         .map_err(|error| error.to_string())
     })
     .await?;
-    let (files, fixture) = initialized?;
+    let (files, fixture) = match initialized {
+        Ok(value) => value,
+        Err(error) => {
+            if display {
+                crate::terminal_output::status("FAIL", "Storage could not be opened");
+            }
+            return Err(error.into());
+        }
+    };
     let gate = Arc::new(Gate::new());
     if !experimental && io::stdin().is_terminal() {
         let mut secret = SecretPage::new(1026)?;
         let len = tokio::select! {
-            result = crate::tools::password::prompt_master_into(&mut secret) => result?,
+            result = crate::tools::password::prompt_into(&mut secret, if display { "\n        Master password: " } else { "Master password: " }, true) => result?,
             _ = term.recv() => return Ok(()),
             _ = interrupt.recv() => return Ok(()),
         };
         let installation = fixture.clone();
-        let key = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             installation
                 .unlock_key(&secret[..len])
                 .map_err(|error| error.to_string())
         })
-        .await??;
+        .await?;
+        let key = match result {
+            Ok(key) => key,
+            Err(error) => {
+                if display {
+                    crate::terminal_output::status("FAIL", "Storage unlock failed");
+                }
+                return Err(error.into());
+            }
+        };
         gate.begin_unlock();
         gate.finish_unlock(Some(key));
+        if display {
+            crate::terminal_output::status(" OK ", "Storage unlocked");
+        }
     }
-    let socket = Socket::bind(&socket)?;
-    let tcp = TcpListener::bind(address).await?;
+    let socket = Socket::bind(&socket).inspect_err(|_| {
+        if display {
+            crate::terminal_output::status("FAIL", "Control socket could not be opened");
+        }
+    })?;
+    let tcp = TcpListener::bind(address).await.inspect_err(|_| {
+        if display {
+            crate::terminal_output::status("FAIL", "HTTP listener could not be opened");
+        }
+    })?;
     let kind = if experimental {
         "experimental HTTP"
     } else {
         "HTTP"
     };
-    println!("{:?}, {kind} on {}", gate.phase(), tcp.local_addr()?);
+    if display {
+        crate::terminal_output::status(" OK ", &format!("HTTP listening on {}", tcp.local_addr()?));
+    } else {
+        println!("{:?}, {kind} on {}", gate.phase(), tcp.local_addr()?);
+    }
     let mut clients = JoinSet::new();
     let (stop_control, _) = watch::channel(());
     let (shutdown, http_stop) = tokio::sync::oneshot::channel();
