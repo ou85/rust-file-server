@@ -4,6 +4,7 @@
 /dist/
 
 # Compiled binaries
+/filesrv
 /rust-file-server
 /rust-file-server.exe
 /rust-file-server-arm64

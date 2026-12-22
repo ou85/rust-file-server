@@ -116,17 +116,16 @@ installation. Runtime locks and the Unix socket are stored under `data/`.
 
 ## Building
 
-```bash
-cargo build --release   
-
-```
-
-## Strip binary
+Install the `x86_64-unknown-linux-musl` Rust target and the usual Linux
+build tools, including `strip`, `readelf` and `file`. Then run:
 
 ```bash
-strip target/release/rust-file-server
-
+./build.sh
 ```
+
+The script builds a generic x86-64 release with the locked dependencies,
+strips and checks its static ELF linkage, and atomically installs `filesrv`
+in the project root. It prints the executable size and SHA-256 digest.
 
 ## Utilities
 
