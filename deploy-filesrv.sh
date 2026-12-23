@@ -16,7 +16,10 @@ done
 [[ $host =~ ^mint@[a-zA-Z0-9][a-zA-Z0-9.:-]*$ ]] || exit 2
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 cd "$root"
-[[ $(git branch --show-current) == develop ]] || { echo 'Switch to develop first.' >&2; exit 1; }
+case "$(git branch --show-current)" in
+    main|develop) ;;
+    *) echo 'Switch to main or develop first.' >&2; exit 1 ;;
+esac
 if ! "$dry_run"; then
     [[ -z $(git status --porcelain) ]] || { echo 'Commit changes before deployment.' >&2; exit 1; }
 fi
@@ -96,13 +99,6 @@ else
 fi
 [[ ! -L $app/filesrv && ( ! -e $app/filesrv || -f $app/filesrv ) ]] || exit 1
 [[ ! -L $app/.env && ( ! -e $app/.env || -f $app/.env ) ]] || exit 1
-port=8080
-if [[ -f $app/.env ]]; then
-    port=$(awk -F= '/^[[:space:]]*PORT[[:space:]]*=/{v=$2; gsub(/[[:space:]]/,"",v); print v}' "$app/.env")
-    [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || {
-        echo 'Expected a single numeric PORT in .env. Existing file left unchanged.' >&2; exit 1;
-    }
-fi
 if ! "$fresh" && [[ ! -f $app/.env || ! -f $app/filesrv ]]; then
     echo 'Existing RFS2 installation is incomplete; inspect it before deployment.' >&2; exit 1
 fi
@@ -205,14 +201,48 @@ start_attempted=true
 sudo -n systemctl start "$service"
 pid=$(systemctl show -p MainPID --value "$service")
 [[ $pid =~ ^[1-9][0-9]*$ ]] || { echo 'Service has no main process.' >&2; exit 1; }
+listening_port() {
+    # Inspect the socket after systemd applies the service environment,
+    # including PORT=0 and any override of the application's .env.
+    local descriptors listeners hex
+    descriptors=$(sudo -n ls -l --quoting-style=escape -- "/proc/$pid/fd") || return
+    listeners=$(sudo -n cat -- "/proc/$pid/net/tcp") || return
+    hex=$(awk '
+        NR == FNR {
+            if (match($0, / -> socket:\[[0-9]+\]$/)) {
+                inode = substr($0, RSTART, RLENGTH)
+                gsub(/[^0-9]/, "", inode)
+                owned[inode] = 1
+            }
+            next
+        }
+        $4 == "0A" && ($10 in owned) && $2 ~ /^(0100007F|00000000):[[:xdigit:]]+$/ {
+            split($2, endpoint, ":")
+            if (!(endpoint[2] in ports)) {
+                ports[endpoint[2]] = 1
+                count++
+            }
+        }
+        END {
+            if (count != 1) exit 1
+            for (port in ports) print port
+        }
+    ' <(printf '%s\n' "$descriptors") - <<< "$listeners") || return
+    [[ $hex =~ ^[[:xdigit:]]{4}$ ]] || return 1
+    printf '%d\n' "$((16#$hex))"
+}
 healthy=false
 for ((i=0; i<15; i++)); do
     sleep 1
     systemctl is-active --quiet "$service"
     [[ $(systemctl show -p MainPID --value "$service") == "$pid" ]] || { echo 'Service restarted unexpectedly.' >&2; exit 1; }
-    if curl -fsS --max-time 2 "http://127.0.0.1:$port/health" >/dev/null; then healthy=true; break; fi
+    if port=$(listening_port) &&
+        curl -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:$port/health" >/dev/null; then
+        healthy=true
+        break
+    fi
 done
-"$healthy" || { echo 'Health check failed. Inspect journalctl -u filesrv.service.' >&2; exit 1; }
+"$healthy" || { echo 'Could not verify the service listening port and health. Inspect filesrv.service and sudo access to its /proc entries.' >&2; exit 1; }
 printf '\n========== [4/4] UNLOCK FILE SERVER ==========\n'
 printf '[ OK ] Server started in Locked mode.\n'
 printf 'Enter the existing MASTER password created during init.\n'
@@ -222,7 +252,9 @@ if ! ./filesrv unlock; then
     exit 1
 fi
 printf '[ OK ] Master password accepted. Storage unlocked.\n'
-curl -fsS --max-time 5 "http://127.0.0.1:$port/ready" >/dev/null
+[[ $(systemctl show -p MainPID --value "$service") == "$pid" ]] || { echo 'Service restarted unexpectedly.' >&2; exit 1; }
+[[ $(listening_port) == "$port" ]] || { echo 'Service listening port changed unexpectedly.' >&2; exit 1; }
+curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$port/ready" >/dev/null
 for ((i=0; i<5; i++)); do
     sleep 1
     systemctl is-active --quiet "$service"

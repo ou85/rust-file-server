@@ -47,14 +47,40 @@ pub struct Files {
 }
 
 pub struct Upload {
-    files: Arc<Files>,
     file: String,
-    name: String,
-    owner: String,
     revision: [u8; 32],
     previous: Option<String>,
     writer: Writer<File>,
     metadata: Option<FileDetails>,
+    // Drop the writer before reclaiming its partial file.
+    pending: PendingUpload,
+}
+
+struct PendingUpload {
+    files: Arc<Files>,
+    name: String,
+    owner: String,
+    armed: bool,
+}
+
+impl Drop for PendingUpload {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let cleanup = || {
+            if let Err(error) = self.files.discard_partial(&self.name, &self.owner) {
+                tracing::warn!(revision = %self.name, %error, "Upload cleanup deferred to recovery");
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        }) {
+            tokio::task::block_in_place(cleanup);
+        } else {
+            cleanup();
+        }
+    }
 }
 
 fn validate_details(
@@ -720,18 +746,23 @@ impl Files {
             return Err("File revision collision".into());
         }
         commit(tx, mutation)?;
-        let (identity, key) = self.context(root, owner, file, revision)?;
-        let output = create_file(&proc_path(&self.partial).join(&name))?;
-        let writer = Writer::new(output, identity, &key)?;
-        Ok(Upload {
+        let mut pending = PendingUpload {
             files: self.clone(),
-            file: file_id,
             name,
             owner: owner.into(),
+            armed: false,
+        };
+        let (identity, key) = self.context(root, owner, file, revision)?;
+        let output = create_file(&proc_path(&self.partial).join(&pending.name))?;
+        pending.armed = true;
+        let writer = Writer::new(output, identity, &key)?;
+        Ok(Upload {
+            file: file_id,
             revision,
             previous,
             writer,
             metadata: None,
+            pending,
         })
     }
 
@@ -850,6 +881,11 @@ fn blob_name(file: Uuid, revision: &[u8; 32]) -> String {
 }
 
 impl Upload {
+    #[cfg(test)]
+    fn leave_for_recovery(mut self) {
+        self.pending.armed = false;
+    }
+
     #[allow(dead_code)]
     pub fn set_details(&mut self, details: FileDetails) {
         self.metadata = Some(details);
@@ -866,7 +902,7 @@ impl Upload {
     }
 
     pub(crate) fn commit(
-        self,
+        mut self,
         cancelled: impl Fn() -> bool,
         checkpoint: impl Fn(&str) -> io::Result<()>,
         mutation: Option<&Mutation<'_>>,
@@ -878,19 +914,23 @@ impl Upload {
         if cancelled() {
             return Err("Upload cancelled".into());
         }
+        let pending = &mut self.pending;
         rename_new(
-            &proc_path(&self.files.partial).join(&self.name),
-            &proc_path(&self.files.blobs).join(&self.name),
+            &proc_path(&pending.files.partial).join(&pending.name),
+            &proc_path(&pending.files.blobs).join(&pending.name),
         )?;
+        // A renamed blob can have an uncertain publication outcome. Only
+        // offline recovery evaluates that journal against durable metadata.
+        pending.armed = false;
         checkpoint("rename")?;
-        self.files.blobs.sync_all()?;
-        self.files.partial.sync_all()?;
+        pending.files.blobs.sync_all()?;
+        pending.files.partial.sync_all()?;
         checkpoint("dir-sync")?;
-        let mut tx = self.files.fixture.db.begin_write()?;
+        let mut tx = pending.files.fixture.db.begin_write()?;
         authorize(&tx, mutation)?;
         tx.set_durability(Durability::Immediate)?;
-        if self.files.production {
-            require_active(&tx, &self.owner)?;
+        if pending.files.production {
+            require_active(&tx, &pending.owner)?;
         }
         {
             let mut files = tx.open_table(FILES)?;
@@ -902,10 +942,10 @@ impl Upload {
             }
             if tx
                 .open_table(PENDING)?
-                .get(self.name.as_str())?
+                .get(pending.name.as_str())?
                 .as_ref()
                 .map(|v| v.value())
-                != Some(self.owner.as_str())
+                != Some(pending.owner.as_str())
             {
                 return Err("Upload reservation changed".into());
             }
@@ -925,22 +965,22 @@ impl Upload {
                 {
                     return Err("Creation time cannot change".into());
                 }
-                validate_details(&tx, &files, &self.file, &self.owner, details)?;
+                validate_details(&tx, &files, &self.file, &pending.owner, details)?;
             }
             let record = serde_json::to_string(&Record {
-                owner: self.owner.clone(),
+                owner: pending.owner.clone(),
                 revision: self.revision,
                 size,
                 metadata,
             })?;
             files.insert(self.file.as_str(), record.as_str())?;
-            tx.open_table(PENDING)?.remove(self.name.as_str())?;
+            tx.open_table(PENDING)?.remove(pending.name.as_str())?;
             if let Some(previous) = self.previous {
                 let previous: Record = serde_json::from_str(&previous)?;
                 let old = blob_name(Uuid::parse_str(&self.file)?, &previous.revision);
                 if tx
                     .open_table(RETIRED)?
-                    .insert(old.as_str(), self.owner.as_str())?
+                    .insert(old.as_str(), pending.owner.as_str())?
                     .is_some()
                 {
                     return Err("Previous revision already retired".into());

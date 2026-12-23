@@ -187,6 +187,7 @@ RSS снимался примерно раз в 2 мс во время выда�
 ## RFS-040 — Security Audit and Stress Testing
 
 - **RFS-040.1 — Cryptography & Key Management Audit.** DONE.
+- **RFS-040.3 — Storage Integrity and Recovery Audit.** DONE.
 
 - **Цель и модули.** Независимо проверить кодеки, KDF, восстановление,
   ограничения локального сокета, потоки, Redb и deployment/systemd.

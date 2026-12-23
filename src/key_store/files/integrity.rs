@@ -528,6 +528,22 @@ struct Paths {
 }
 
 impl Files {
+    pub(super) fn discard_partial(&self, name: &str, owner: &str) -> Result<()> {
+        // The upload owns this reservation; the guard runs after its writer
+        // closes. Recovery under the installation lock handles renamed blobs.
+        let scan = Scan::new(&self.fixture.db, Some(&self.blobs), Some(&self.partial))?;
+        if lookup(scan.pending.as_ref(), name)?.as_deref() != Some(owner) {
+            return Err("Upload reservation no longer matches its owner".into());
+        }
+        let identity = scan.journal_identity(name, owner, true, true)?;
+        let paths = scan.check_journal_paths(name, identity, true)?;
+        if paths.blob.is_some() {
+            return Err("Renamed upload requires offline recovery".into());
+        }
+        drop(scan);
+        self.remove(paths, PENDING, name, |_| Ok(()))
+    }
+
     fn remove(
         &self,
         paths: Paths,
