@@ -1,8 +1,8 @@
 # Rust File Server — Phase 3 Roadmap
 
 Требования утверждены владельцем **2026-12-18**. Ветка `develop`.
-Версия на момент аудита — **0.1.0**, целевой релиз — **0.2.0**,
-формат хранилища — **RFS2**.
+Версия на момент аудита — **0.1.0**. Готовится релиз **0.2.0**
+с форматом хранилища **RFS2**. См. [заметки к релизу](RELEASE-NOTES-0.2.0.md).
 
 | ID | Задача | Статус |
 |---|---|---|
@@ -16,8 +16,8 @@
 | RFS-037 | RFS2 Encrypted File Format | DONE |
 | RFS-038 | Data Integrity and Verification | DONE |
 | RFS-039 | Clean Server Initialization | DONE |
-| RFS-040 | Security Audit and Stress Testing | IN PROGRESS |
-| RFS-041 | Release 0.2.0 | PLANNED |
+| RFS-040 | Security Audit and Stress Testing | DONE |
+| RFS-041 | Release 0.2.0 | IN PROGRESS |
 
 ## Контекст для следующего разработчика
 
@@ -187,6 +187,10 @@ RSS снимался примерно раз в 2 мс во время выда�
 ## RFS-040 — Security Audit and Stress Testing
 
 - **RFS-040.1 — Cryptography & Key Management Audit.** DONE.
+- **RFS-040.2 — Authentication and Authorization Audit.** DONE.
+- **RFS-040.3 — Storage Integrity and Recovery Audit.** DONE.
+- **RFS-040.4 — Performance and Stress Testing.** DONE.
+- **RFS-040.5 — Final Validation.** DONE.
 
 - **Цель и модули.** Независимо проверить кодеки, KDF, восстановление,
   ограничения локального сокета, потоки, Redb и deployment/systemd.
@@ -213,8 +217,8 @@ RSS снимался примерно раз в 2 мс во время выда�
   RFS-040. Обновить версии в Cargo.toml/lock, README, release notes и
   утверждённые операционные инструкции.
 - **Зависимости.** Новых обязательных нет.
-- **Приёмка и тесты.** Форматирование, check, тесты и строгий Clippy,
-  статическая ARM64 MUSL сборка/ELF, проверенный SHA-256, rehearsal нового
+- **Приёмка и тесты.** Форматирование, тесты и строгий Clippy,
+  статические сборки MUSL для x86-64 и AArch64, проверка ELF, размера и SHA-256, rehearsal нового
   init, ручного переноса и восстановления. Deployment не трогает
   `data/`, unlock выполняется отдельно, старое хранилище сохранено.
 - **Риски и порядок.** Несовместимый rollback бинарника, неполный перенос,

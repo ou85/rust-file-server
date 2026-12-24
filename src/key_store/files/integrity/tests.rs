@@ -37,7 +37,7 @@ fn owners(fixture: &Fixture) -> (String, String) {
 
 fn publish(files: &Arc<Files>, key: &SecretKey, owner: &str, id: Uuid, data: &[u8]) -> String {
     let mut upload = files.begin_upload(key, owner, id, None).unwrap();
-    let name = upload.name.clone();
+    let name = upload.pending.name.clone();
     upload.push(data).unwrap();
     assert_eq!(upload.finish(|| false, None).unwrap(), data.len() as u64);
     name
@@ -163,8 +163,8 @@ fn recovery_retains_unknown_corrupt_and_conflicting_objects() {
     let blocked = files
         .begin_upload(&key, &other, Uuid::new_v4(), None)
         .unwrap();
-    let blocked_name = blocked.name.clone();
-    drop(blocked);
+    let blocked_name = blocked.pending.name.clone();
+    blocked.leave_for_recovery();
     fs::set_permissions(
         partial.join(&blocked_name),
         fs::Permissions::from_mode(0o644),
@@ -173,19 +173,19 @@ fn recovery_retains_unknown_corrupt_and_conflicting_objects() {
     let both = files
         .begin_upload(&key, &owner, Uuid::new_v4(), None)
         .unwrap();
-    let both_name = both.name.clone();
-    drop(both);
+    let both_name = both.pending.name.clone();
+    both.leave_for_recovery();
     journal(&fixture, RETIRED, &both_name, &owner);
     let abandoned = files
         .begin_upload(&key, &owner, Uuid::new_v4(), None)
         .unwrap();
-    let abandoned_name = abandoned.name.clone();
-    drop(abandoned);
+    let abandoned_name = abandoned.pending.name.clone();
+    abandoned.leave_for_recovery();
     let mismatch = files
         .begin_upload(&key, &owner, Uuid::new_v4(), None)
         .unwrap();
-    let mismatch_name = mismatch.name.clone();
-    drop(mismatch);
+    let mismatch_name = mismatch.pending.name.clone();
+    mismatch.leave_for_recovery();
     fs::copy(blobs.join(&good), partial.join(&mismatch_name)).unwrap();
     let size_mismatch = Uuid::new_v4();
     let size_name = publish(&files, &key, &owner, size_mismatch, b"metadata");
@@ -335,11 +335,11 @@ fn killed_recovery_releases_exclusive_lock_and_retries() {
     let previous = publish(&files, &key, &owner, id, b"old");
     let current = publish(&files, &key, &owner, id, b"new");
     let active = files.begin_upload(&key, &owner, id, None).unwrap();
-    let abandoned = active.name.clone();
+    let abandoned = active.pending.name.clone();
     assert!(Fixture::open(&dir.data()).is_err());
     assert!(OfflineStore::open(&dir.data()).is_err());
     assert!(dir.data().join(PARTIAL_DIR).join(&abandoned).exists());
-    drop(active);
+    active.leave_for_recovery();
     drop(files);
     drop(fixture);
 
@@ -544,7 +544,7 @@ fn full_verification_reports_metadata_defects_in_the_read_snapshot() {
         .unwrap();
     let id = Uuid::new_v4();
     let mut upload = files.begin_upload(&key, &owner.id, id, None).unwrap();
-    let name = upload.name.clone();
+    let name = upload.pending.name.clone();
     upload.set_details(FileDetails {
         filename: "data.txt".into(),
         folder_id: child.id.clone(),
@@ -835,4 +835,68 @@ fn scrub_discards_defects_after_replacement_or_deletion() {
             assert!(files.delete(&owner, id, || false, None).unwrap());
         }
     }
+}
+
+#[test]
+fn abandoned_upload_cleanup_preserves_active_and_published_revisions() {
+    let dir = TestDir::new();
+    let fixture = Arc::new(Fixture::open(&dir.data()).unwrap());
+    let key = fixture.unlock_key(PASSWORD).unwrap();
+    let (owner, _) = owners(&fixture);
+    let files = Arc::new(Files::open(fixture.clone()).unwrap());
+    let id = Uuid::new_v4();
+    let published = publish(&files, &key, &owner, id, b"published");
+    let active = files.begin_upload(&key, &owner, id, None).unwrap();
+    let active_name = active.pending.name.clone();
+    let mut abandoned = files.begin_upload(&key, &owner, id, None).unwrap();
+    let abandoned_name = abandoned.pending.name.clone();
+    abandoned.push(&vec![1; BLOCK + 1]).unwrap();
+    drop(abandoned);
+
+    let partials = dir.data().join(PARTIAL_DIR);
+    assert!(!partials.join(&abandoned_name).exists());
+    assert!(partials.join(&active_name).exists());
+    assert!(dir.data().join(BLOBS_DIR).join(&published).exists());
+    let tx = fixture.db.begin_read().unwrap();
+    let pending = tx.open_table(PENDING).unwrap();
+    assert!(pending.get(abandoned_name.as_str()).unwrap().is_none());
+    assert_eq!(
+        pending.get(active_name.as_str()).unwrap().unwrap().value(),
+        owner
+    );
+    drop(tx);
+    drop(active);
+
+    let blocked = files.begin_upload(&key, &owner, id, None).unwrap();
+    let blocked_name = blocked.pending.name.clone();
+    let blocked_path = partials.join(&blocked_name);
+    fs::set_permissions(&blocked_path, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(blocked);
+    assert!(blocked_path.exists());
+    let tx = fixture.db.begin_read().unwrap();
+    assert!(
+        tx.open_table(PENDING)
+            .unwrap()
+            .get(blocked_name.as_str())
+            .unwrap()
+            .is_some()
+    );
+    drop(tx);
+    fs::set_permissions(&blocked_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // The next recovery can retry a cleanup that was refused at runtime.
+    drop((files, fixture));
+    let (files, fixture) = Files::start(Fixture::open(&dir.data()).unwrap(), true).unwrap();
+    assert!(!blocked_path.exists());
+    assert!(files.open_file(&key, &owner, id).unwrap().is_some());
+    assert!(
+        fixture
+            .db
+            .begin_read()
+            .unwrap()
+            .open_table(PENDING)
+            .unwrap()
+            .is_empty()
+            .unwrap()
+    );
 }
