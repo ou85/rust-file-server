@@ -2,6 +2,8 @@
 
 A simple encrypted file server written in Rust.
 
+Current package version: **0.2.0**. See the [0.2.0 release notes](docs/RELEASE-NOTES-0.2.0.md) for security, recovery, and deployment changes.
+
 This project is being developed as a learning exercise to explore:
 
 - Rust programming language
